@@ -1106,7 +1106,7 @@ fn main() -> Result<()> {
         mixer::ask(mixer::Ask::Listen);
         app.place_isle();
         if app.minds() { status::ask(status::Ask::Look) }
-        if app.st.bar.on { app.set_bar(true) }
+        if app.st.bar.on { app.set_bar(true) } else { tasks::free_strip(None); }
         if !app.st.welcomed { app.open(panel::Page::Hello(0)) }
         app.run();
         if app.st.bar.on { app.end_bar() }

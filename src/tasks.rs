@@ -219,6 +219,8 @@ fn windows(known: &mut HashMap<isize, Badge>, before: &[Win]) -> Vec<Win> {
     }).collect();
     let place = |w: &Win| before.iter().position(|b| b.window == w.window).unwrap_or(usize::MAX);
     list.sort_by_key(place);
+    // Pictures of a pretended screen can leave a program out.
+    if !crate::pretended().is_empty() { if let Ok(name) = std::env::var("SERENITY_WITHOUT") { list.retain(|w| !w.badge.exe.contains(&name)) } }
     list
 }
 
@@ -350,7 +352,7 @@ pub fn show_tray(on: bool) {
     if !crate::pretended().is_empty() { return }
     if let Some(t) = tray() { unsafe { let _ = ShowWindow(t, if on { SW_SHOWNA } else { SW_HIDE }); } }
     for t in trays() { unsafe { let _ = ShowWindow(t, if on || !covered(t) { SW_SHOWNA } else { SW_HIDE }); } }
-    if on { unmend() }
+    if on { free_strip(None); }
 }
 
 /// So much of an edge of the screen.
@@ -376,64 +378,56 @@ pub fn reserve(window: isize, screen: RECT, edge: Edge, high: i32) {
     }
 }
 
-/// The taskbar of Windows keeps its place while it is hidden. With the bar at another edge that would be an empty strip, so
-/// this is what the space for windows should be instead, if it is not that already. [tray] is that taskbar.
-fn mended(screen: RECT, work: RECT, tray: RECT, edge: Edge, high: i32) -> Option<RECT> {
-    let (at, wide) = (RECT { left: tray.left.max(screen.left), top: tray.top.max(screen.top), right: tray.right.min(screen.right), bottom: tray.bottom.min(screen.bottom) }, tray.right - tray.left > tray.bottom - tray.top);
-    if at.right <= at.left || at.bottom <= at.top { return None }
-    let theirs = match (wide, at.top <= screen.top, at.left <= screen.left) { (true, true, _) => Edge::Top, (true, ..) => Edge::Bottom, (_, _, true) => Edge::Left, _ => Edge::Right };
-    if theirs == edge { return None }
-    let mut to = work;
-    // Only when nothing else lies there than that taskbar.
-    match theirs {
-        Edge::Bottom if work.bottom == at.top => to.bottom = screen.bottom,
-        Edge::Top if work.top == at.bottom => to.top = screen.top,
-        Edge::Left if work.left == at.right => to.left = screen.left,
-        Edge::Right if work.right == at.left => to.right = screen.right,
-        _ => return None,
-    }
-    // Explorer may not have made room for the bar yet.
-    let mine = strip(screen, edge, high);
-    let ready = match edge { Edge::Bottom => work.bottom <= mine.top, Edge::Top => work.top >= mine.bottom, Edge::Left => work.left >= mine.right, Edge::Right => work.right <= mine.left };
-    ready.then_some(to)
-}
-
 fn space(of: HMONITOR) -> Option<(RECT, RECT)> {
     let mut about = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe { GetMonitorInfoW(of, &mut about) }.as_bool().then_some((about.rcMonitor, about.rcWork))
 }
 
-/// Gives the strip of the hidden taskbar to the windows. Says whether something had to be done. No setting is changed.
-pub fn mend(screen: RECT, edge: Edge, high: i32) -> bool {
-    if !crate::pretended().is_empty() { return false }
-    let mut done = false;
-    for t in tray().into_iter().chain(trays()) {
-        let mut at = RECT::default();
-        let Some((area, work)) = space(unsafe { MonitorFromWindow(t, MONITOR_DEFAULTTONEAREST) }) else { continue };
-        if area != screen || unsafe { GetWindowRect(t, &mut at) }.is_err() { continue }
-        if let Some(mut to) = mended(screen, work, at, edge, high) {
-            done |= unsafe { SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut to as *mut _ as *mut _), SPIF_SENDCHANGE) }.is_ok();
-        }
-    }
-    done
+fn state() -> u32 {
+    use windows::Win32::UI::Shell::*;
+    let mut about = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+    unsafe { SHAppBarMessage(ABM_GETSTATE, &mut about) as u32 }
 }
 
-/// Once the taskbar is back, windows end beside it again.
-pub fn unmend() {
+fn hides_itself(on: bool) {
     use windows::Win32::UI::Shell::*;
-    if !crate::pretended().is_empty() { return }
+    let now = state();
+    let mut about = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: tray().unwrap_or_default(), lParam: LPARAM(if on { now | ABS_AUTOHIDE } else { now & !ABS_AUTOHIDE } as isize), ..Default::default() };
+    unsafe { SHAppBarMessage(ABM_SETSTATE, &mut about); }
+}
+
+/// There while the taskbar of Windows only hides itself because Yugen said so. It is left behind when the PC loses its power.
+fn mark() -> std::path::PathBuf { crate::store::State::folder().join("taskbar.txt") }
+
+/// The guard cannot always read that file, so it is told as well.
+fn tell_guard(on: bool) {
+    use windows::Win32::System::Threading::*;
+    let name = wide(&format!("Local\\YugenHides{}", std::process::id()));
+    unsafe { if let Ok(e) = OpenEventW(EVENT_MODIFY_STATE, false, crate::gpu::pcw(&name)) { let _ = if on { SetEvent(e) } else { ResetEvent(e) }; let _ = CloseHandle(e); } }
+}
+
+/// The taskbar of Windows keeps its place while it is hidden, and Explorer takes it back at once when a program gives it away.
+/// One that hides itself has no place. So this turns that setting on while the bar is at another edge, and off again after that.
+/// Whoever had it on before keeps it. Says whether something changed.
+pub fn free_strip(edge: Option<Edge>) -> bool {
+    use windows::Win32::UI::Shell::*;
+    if !crate::pretended().is_empty() { return false }
     let mut about = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
-    // One that hides itself never had a place.
-    if unsafe { SHAppBarMessage(ABM_GETSTATE, &mut about) } as u32 & ABS_AUTOHIDE != 0 { return }
-    for t in tray().into_iter().chain(trays()) {
-        let mut at = RECT::default();
-        let Some((area, work)) = space(unsafe { MonitorFromWindow(t, MONITOR_DEFAULTTONEAREST) }) else { continue };
-        if unsafe { GetWindowRect(t, &mut at) }.is_err() { continue }
-        let wide = at.right - at.left > at.bottom - at.top;
-        let mut to = work;
-        if wide { if at.top <= area.top { to.top = to.top.max(at.bottom) } else { to.bottom = to.bottom.min(at.top) } } else if at.left <= area.left { to.left = to.left.max(at.right) } else { to.right = to.right.min(at.left) }
-        if to != work { unsafe { let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut to as *mut _ as *mut _), SPIF_SENDCHANGE); } }
+    let theirs = if unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &mut about) } == 0 { None } else { Some(match about.uEdge { ABE_TOP => Edge::Top, ABE_LEFT => Edge::Left, ABE_RIGHT => Edge::Right, _ => Edge::Bottom }) };
+    let (away, marked, on) = (edge.is_some() && theirs.is_some() && edge != theirs, mark().exists(), state() & ABS_AUTOHIDE != 0);
+    if away {
+        if on { if marked { tell_guard(true) } return false }
+        // Without that note nobody would know later that it has to be undone.
+        if std::fs::write(mark(), "Yugen lets the taskbar of Windows hide itself while its own bar is at another edge.").is_err() { return false }
+        tell_guard(true);
+        hides_itself(true);
+        return true;
     }
+    if !marked { return false }
+    if on { hides_itself(false) }
+    let _ = std::fs::remove_file(mark());
+    tell_guard(false);
+    on
 }
 
 pub fn release(window: isize) {
@@ -527,8 +521,12 @@ pub fn guard(process: u32, windows: Vec<isize>) {
         // While this exists, Yugen knows that somebody watches.
         let name = sign(process);
         let _here = CreateEventW(None, true, true, crate::gpu::pcw(&name));
+        // Whether the taskbar has to stop hiding itself then.
+        let name = wide(&format!("Local\\YugenHides{process}"));
+        let hides = CreateEventW(None, true, false, crate::gpu::pcw(&name));
         WaitForSingleObject(watched, INFINITE);
         show_tray(true);
+        if hides.is_ok_and(|e| WaitForSingleObject(e, 0) == WAIT_OBJECT_0) { hides_itself(false) }
         // The windows are gone, but Explorer still knows their numbers.
         for w in windows { release(w) }
         // Explorer may be starting again at this very moment.
@@ -577,22 +575,6 @@ mod tests {
         let desk = unsafe { FindWindowExW(None, None, windows::core::w!("Progman"), None) }.unwrap();
         for (w, kin, top) in order(desk) { println!("{w} {kin:?} {top} {}", class(HWND(w as *mut _))) }
         println!("hidden icons {:?}, laid {:?}, size {:?}", hidden_icons(), hidden_laid(), hidden_size());
-    }
-
-    #[test]
-    fn the_strip_of_the_hidden_taskbar_is_used() {
-        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
-        let (screen, tray) = (r(0, 0, 1920, 1080), r(0, 1040, 1920, 1080));
-        // The bar at the left, room was made for it already.
-        assert_eq!(mended(screen, r(72, 0, 1920, 1040), tray, Edge::Left, 72), Some(r(72, 0, 1920, 1080)));
-        // Not yet, done already, at the same edge, or something else lies there too.
-        assert_eq!(mended(screen, r(0, 0, 1920, 1040), tray, Edge::Left, 72), None);
-        assert_eq!(mended(screen, r(72, 0, 1920, 1080), tray, Edge::Left, 72), None);
-        assert_eq!(mended(screen, r(0, 0, 1920, 1016), tray, Edge::Bottom, 64), None);
-        assert_eq!(mended(screen, r(0, 72, 1920, 1000), tray, Edge::Top, 72), None);
-        assert_eq!(mended(screen, r(62, 72, 1920, 1080), r(0, 0, 62, 1080), Edge::Top, 72), Some(r(0, 72, 1920, 1080)));
-        // On the screen beside it.
-        assert_eq!(mended(r(1920, 0, 3840, 1080), r(1992, 0, 3840, 1080), tray, Edge::Left, 72), None);
     }
 
     #[test]

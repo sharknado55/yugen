@@ -396,6 +396,7 @@ impl App {
         for b in self.bars_mut() { b.ready = true }
         hotkeys::listen(true);
         hotkeys::switches(self.st.bar.switch);
+        self.free_strip();
         self.place_bar();
         let front = unsafe { GetForegroundWindow() }.0 as isize;
         for b in self.bars_mut() { b.front = front }
@@ -446,20 +447,17 @@ impl App {
             if let Some(l) = &mut b.wave { l.clear() }
             if let Some(l) = &mut b.song { l.clear() }
         }
+        self.free_strip();
         self.place_bar();
         self.place_isle();
         self.look_around();
     }
 
-    /// The hidden taskbar of Windows keeps its strip when the bar is at another edge. Maximized windows get it back, after
-    /// Explorer has done its part. Should Explorer insist, it stays as it is.
-    pub fn mend_space(&mut self, times: u32) {
-        if !self.st.bar.on || !self.bar.ready || times == 0 { return }
-        self.after(350, act(move |a| {
-            if !a.st.bar.on || !a.bar.ready { return }
-            let all: Vec<_> = a.bars().map(|b| (b.screen.area, b.edge, b.room.0)).collect();
-            if all.into_iter().fold(false, |any, (area, edge, high)| tasks::mend(area, edge, high) | any) { a.mend_space(times - 1) }
-        }));
+    /// The taskbar of Windows gives its place away while the bar is at another edge.
+    fn free_strip(&mut self) {
+        if !self.st.bar.on || !self.bar.ready || !tasks::free_strip(Some(self.st.bar.edge)) { return }
+        // Explorer needs a moment for that, and everything it was asked for before counted from the old place.
+        for ms in [500, 1_500] { self.after(ms, act(|a| for b in a.bars() { if b.ready && b.room.0 > 0 { tasks::reserve(b.window.0 as isize, b.room.1, b.edge, b.room.0) } })) }
     }
 
     pub fn pinned(&mut self, pins: Vec<index::App>) {
@@ -851,16 +849,15 @@ impl App {
         if self.bar.tall.goal != full as i32 as f32 {
             self.bar.grown.go(full as i32 as f32);
             self.bar.tall.goal = full as i32 as f32;
-            // An island below it moves along.
-            if self.bar.edge == Edge::Top && self.bar.who == Who::Bar { self.place_isle() }
         }
+        // An island below it moves along, also when the bar has only just come or gets another height.
+        if self.bar.who == Who::Bar && self.isle.under != self.bar.below() { self.place_isle() }
         // Maximized windows end above it, unless it hides itself.
         let deep = self.bar.high + if self.st.bar.grows || self.bar.lift == 0.0 { 0.0 } else { 2.0 * self.bar.lift };
         let room = if self.st.bar.on && self.bar.ready && !self.st.bar.hides { ((deep * self.bar.screen.scale).round() as i32, self.bar.screen.area) } else { (0, self.bar.room.1) };
         if room != self.bar.room {
             self.bar.room = room;
             if room.0 > 0 { tasks::reserve(self.bar.window.0 as isize, room.1, self.bar.edge, room.0) } else { tasks::release(self.bar.window.0 as isize) }
-            self.mend_space(3);
         }
         let arranging = self.arranging();
         let forecast = self.st.place.as_ref().or(self.st.widgets.iter().find_map(|w| w.place.as_ref())).and_then(|p| self.weather.iter().find(|f| f.place == *p));

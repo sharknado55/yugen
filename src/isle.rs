@@ -114,6 +114,8 @@ pub struct Isle {
     second: i64,
     /// The first news of something is no change.
     pub known: [bool; 2],
+    /// How much of the upper edge the bar takes, in pixels.
+    pub under: i32,
     /// Where it takes the pointer: the glass, and what else belongs to it at the edge.
     region: [[i32; 4]; 2],
     pub stale: bool,
@@ -124,7 +126,7 @@ impl Isle {
         let mut isle = Isle {
             window, target: None, layer: None, bars: Vec::new(), danced: None, screen, wide: Spring::far(60.0, (0.74, 330.0)), tall: Spring::far(SMALL_HIGH, (0.78, 360.0)), out: Spring::new(0.0, (0.72, 260.0)), fresh: Spring::new(0.0, CALM), wash: Spring::new(0.0, CALM),
             show: Show::Gone, flash: None, near: false, open: false, leaf: Leaf::Home, gone: None, slide: Spring::new(1.0, (0.82, 300.0)), ears: Default::default(), line: Spring::new(0.0, (0.9, 120.0)), said: (String::new(), Spring::new(1.0, (0.9, 260.0))), held: false, drags: false, things: Vec::new(), roll: Spring::far(0.0, SWIFT), told: None, tiles: Vec::new(), grab: None, hauls: 0, thumbs: HashMap::new(), turn: 0, zones: Vec::new(), hover: None, press: None, pressed: Spring::new(1.0, POP), seek: Glider::new(0.0), slot: None, pulls: false, hold: None, pieces: HashMap::new(),
-            quiet: None, second: 0, known: [false; 2], region: [[-1; 4]; 2], stale: true,
+            quiet: None, second: 0, known: [false; 2], under: 0, region: [[-1; 4]; 2], stale: true,
         };
         isle.attach(gpu)?;
         Ok(isle)
@@ -210,7 +212,8 @@ impl App {
     pub fn place_isle(&mut self) {
         self.isle.screen = self.screen_named("").clone();
         // With the bar at the upper edge it hangs below that.
-        if self.st.bar.on { self.isle.screen.area.top += self.bar_of(Who::Bar).below() }
+        self.isle.under = self.bar_of(Who::Bar).below();
+        if self.st.bar.on { self.isle.screen.area.top += self.isle.under }
         crate::KEEPS.store(self.st.isle.on && self.st.isle.shelf, std::sync::atomic::Ordering::Relaxed);
         self.isle.region = [[-1; 4]; 2];
         self.isle.stale = true;
