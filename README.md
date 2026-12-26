@@ -56,11 +56,16 @@ Fourteen pictures come with Yugen, and twelve moving ones from [Afterglow](https
 
 ## Install
 
-1. Download `yugen.exe` from [Releases](https://github.com/sharknado55/yugen/releases/latest).
-2. Put it where it can stay and open it. There is nothing to install.
-3. Windows may warn you, because the program is not signed. Choose **More info**, then **Run anyway**.
+<img src="pictures/setup.jpg" alt="The setup window in glass with one Install button, and a page of the tour that asks for the look">
 
-**To remove it,** choose **Quit Yugen** in the settings, then delete `yugen.exe` and the folder `%APPDATA%\Yugen`. If it starts with Windows, switch that off first.
+1. Download `Yugen-Setup.exe` from [Releases](https://github.com/sharknado55/yugen/releases/latest) and open it.
+2. Windows may warn you, because the program is not signed. Choose **More info**, then **Run anyway**.
+3. Choose **Install**. It is only for you, so no administrator is needed.
+4. A short tour follows: the look, your widgets, the bar, the island and the weather. You can skip it, and take it again from the settings.
+
+**To update,** open the newer `Yugen-Setup.exe`. Your settings stay.
+
+**To remove it,** go to **Apps** in the settings of Windows and uninstall Yugen. You choose whether your settings go, too.
 
 ## Good to know
 

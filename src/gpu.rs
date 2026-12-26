@@ -140,6 +140,9 @@ pub struct Body {
     pub dark: f32,
 }
 
+/// A picture that is drawn anew each time, to be shown and to be seen through glass.
+pub struct Canvas { pub view: ID3D11ShaderResourceView, pub bitmap: ID2D1Bitmap1, pub size: (u32, u32), to: ID3D11RenderTargetView, whole: ID3D11VertexShader }
+
 struct Scratch {
     texture: ID3D11Texture2D,
     view: ID3D11RenderTargetView,
@@ -327,6 +330,39 @@ impl Gpu {
             self.device.OpenSharedResource(windows::Win32::Foundation::HANDLE(handle as *mut _), &mut texture)?;
             self.device.CreateShaderResourceView(texture.as_ref().unwrap(), None, Some(&mut view))?;
             Ok(view.unwrap())
+        }
+    }
+
+    pub fn canvas(&self, w: u32, h: u32) -> Result<Canvas> {
+        unsafe {
+            let (mut texture, mut view, mut to, mut whole) = (None, None, None, None);
+            self.device.CreateVertexShader(include_bytes!(concat!(env!("OUT_DIR"), "/whole.cso")), None, Some(&mut whole))?;
+            self.device.CreateTexture2D(&D3D11_TEXTURE2D_DESC {
+                Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT, BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32, ..Default::default()
+            }, None, Some(&mut texture))?;
+            let texture: ID3D11Texture2D = texture.unwrap();
+            self.device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+            self.device.CreateRenderTargetView(&texture, None, Some(&mut to))?;
+            let bitmap = self.dc.CreateBitmapFromDxgiSurface(&texture.cast::<IDXGISurface>()?, Some(&D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_IGNORE }, dpiX: 96.0, dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_NONE, colorContext: std::mem::ManuallyDrop::new(None),
+            }))?;
+            Ok(Canvas { view: view.unwrap(), bitmap, size: (w, h), to: to.unwrap(), whole: whole.unwrap() })
+        }
+    }
+
+    pub fn glow(&self, which: usize, area: RECT) -> Result<crate::glow::Glow> { crate::glow::Glow::new(&self.device, which, &[area]) }
+
+    /// Draws the next picture of a wallpaper that moves. [area] is where it lies on the screen.
+    pub fn flow(&self, glow: &mut crate::glow::Glow, on: &Canvas, area: RECT) {
+        unsafe {
+            let c = &self.context;
+            c.ClearState();
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetShader(&on.whole, None);
+            c.PSSetSamplers(0, Some(&[Some(self.even.clone())]));
+            glow.draw(c, &on.to, &[area], true);
         }
     }
 

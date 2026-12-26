@@ -130,7 +130,7 @@ impl Glow {
         unsafe {
             GetCursorPos(&mut p).ok()?;
             let r = screens.iter().find(|r| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom)?;
-            if !matches!(tasks::class(GetAncestor(WindowFromPoint(p), GA_ROOT)).as_str(), "WorkerW" | "Progman" | "Yugen") { return None }
+            if !matches!(tasks::class(GetAncestor(WindowFromPoint(p), GA_ROOT)).as_str(), "WorkerW" | "Progman" | "Yugen" | "YugenSetup") { return None }
             Some([(p.x - r.left) as f32 / (r.right - r.left) as f32 * 2.0 - 1.0, (p.y - r.top) as f32 / (r.bottom - r.top) as f32 * 2.0 - 1.0])
         }
     }

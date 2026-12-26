@@ -76,6 +76,10 @@ pub enum Page {
     Hidden,
 }
 
+/// The steps of the welcome, and the one that asks for a city.
+const STEPS: u8 = 7;
+const CITY: u8 = 5;
+
 enum Item {
     Title(String),
     /// A title with the way back to another page.
@@ -101,7 +105,7 @@ enum Item {
     /// The most important thing of a page, with a line on what it does.
     Big { sign: &'static str, name: &'static str, more: &'static str, go: Act },
     /// Something good to know.
-    Tip { sign: &'static str, name: String, more: &'static str },
+    Tip { sign: &'static str, name: String, more: &'static str, done: bool },
     /// Which step of how many this is.
     Dots(usize, usize),
     /// A few words with a link at their end.
@@ -455,7 +459,7 @@ impl App {
                 p.fields = vec![Field::new(&p.draft.name), Field::default()];
                 p.slot = Some(0);
             }
-            Page::City(_) => {
+            Page::City(_) | Page::Hello(CITY) => {
                 p.cities.clear();
                 p.fields = vec![Field::default()];
                 p.slot = Some(0);
@@ -592,6 +596,22 @@ impl App {
         aside(move || { let found = weather::places(&name); send(Mail::Cities(turn, found)) });
     }
 
+    /// The place chosen in the welcome counts everywhere that has none yet.
+    fn live_in(&mut self, place: &Place) {
+        self.st.place = Some(place.clone());
+        for w in self.st.widgets.iter_mut().filter(|w| w.kind == Kind::Weather && w.place.is_none()) { w.place = Some(place.clone()) }
+        self.panel.cities.clear();
+        self.panel.fields = vec![Field::default()];
+        self.panel.awake();
+    }
+
+    /// Something of the welcome was tried out.
+    pub fn tries(&mut self, what: usize) {
+        if !matches!(self.panel.page, Some(Page::Hello(_))) { return }
+        self.tried[what] = true;
+        self.panel.stale = true;
+    }
+
     pub fn cities(&mut self, turn: u32, found: Option<Vec<Place>>) {
         if turn != self.panel.turn { return }
         self.panel.said = match &found { None => "No connection".into(), Some(f) if f.is_empty() => "No such place found".into(), _ => String::new() };
@@ -671,14 +691,13 @@ impl App {
             }
             Page::Add => all.push(Item::Tiles(Kind::ALL.iter().map(|k| { let kind = *k; (kind.sign(), kind.name(), act(move |a| { a.close_panel(); a.add(kind) })) }).collect())),
             Page::Hello(step) => {
-                const STEPS: u8 = 5;
                 let next = act(move |a: &mut App| a.open(Page::Hello(step + 1)));
                 let back = act(move |a: &mut App| a.open(Page::Hello(step.max(1) - 1)));
                 match step {
                     0 => {
                         all.push(Item::Title("Welcome to Yugen".into()));
                         all.push(Item::Say("A calm desktop in glass: widgets behind your windows, a quick search, a bar, a Start menu and a dynamic island.".into()));
-                        all.push(Item::Say("A few choices, then you are done. Everything can be changed later in Settings.".into()));
+                        all.push(Item::Say("Six short steps set it up. You see each choice at once, and everything can be changed later in Settings.".into()));
                     }
                     1 => {
                         let l = &self.st.look;
@@ -698,19 +717,43 @@ impl App {
                         all.push(Item::Note("Optional. A setup changes the widgets, the look and the wallpaper of Windows. What you have now is kept as Before.".into()));
                     }
                     3 => {
-                        all.push(Item::Title("Bar and island".into()));
-                        all.push(Item::Switch { name: "Yugen bar in place of the taskbar", on: self.st.bar.on, go: act(|a| { let on = !a.st.bar.on; a.set_bar(on) }) });
+                        let b = &self.st.bar;
+                        all.push(Item::Title("Your bar".into()));
+                        all.push(Item::Switch { name: "Yugen bar in place of the taskbar", on: b.on, go: act(|a| { let on = !a.st.bar.on; a.set_bar(on) }) });
+                        if b.on {
+                            all.push(Item::Choice { name: "Edge of the screen", names: vec!["Bottom", "Top", "Left", "Right"], chosen: Edge::ALL.iter().position(|e| *e == b.edge).unwrap_or(0), go: Edge::ALL.iter().map(|e| { let e = *e; act(move |a| a.move_bar(e)) }).collect() });
+                            all.push(Item::Switch { name: "Hide it until it is needed", on: b.hides, go: act(|a| a.st.bar.hides = !a.st.bar.hides) });
+                            all.push(Item::Tip { sign: signs::MOVE, name: "Its parts can move".into(), more: "Hold one to drag it. The right button adds more or takes one out.", done: false });
+                        }
                         all.push(Item::Note("The taskbar of Windows is only hidden. It comes back when Yugen quits.".into()));
-                        all.push(Item::Switch { name: "Dynamic island at the top", on: self.st.isle.on, go: act(|a| a.st.isle.on = !a.st.isle.on) });
-                        all.push(Item::Note("Shows music, the timer, sound, brightness and charging.".into()));
-                        all.push(Item::Switch { name: "Start with Windows", on: starts(None), go: act(|a| { starts(Some(!starts(None))); a.panel.stale = true }) });
+                    }
+                    4 => {
+                        let i = &self.st.isle;
+                        all.push(Item::Title("Dynamic island".into()));
+                        all.push(Item::Switch { name: "Show it at the top of the screen", on: i.on, go: act(|a| a.st.isle.on = !a.st.isle.on) });
+                        if i.on {
+                            all.push(Item::Looks { name: "Shape", kind: Kinds::Shape, names: vec!["Pill", "Notch", "Ramp"], chosen: i.shape.min(2) as usize, go: (0..3).map(|n| act(move |a| a.st.isle.shape = n)).collect() });
+                            all.push(Item::Looks { name: "Made of", kind: Kinds::Skin, names: vec!["Glass", "Black", "Accent"], chosen: i.skin.min(2) as usize, go: (0..3).map(|n| act(move |a| a.st.isle.skin = n)).collect() });
+                        }
+                        all.push(Item::Note("Music, the timer, sound, brightness and charging. Rest the pointer on it to open it, or drop a file on it to keep it at hand.".into()));
+                    }
+                    CITY => {
+                        all.push(Item::Title("Where are you?".into()));
+                        if let Some(p) = &self.st.place { all.push(Item::Tip { sign: signs::PLACE, name: p.name.split(',').next().unwrap_or("").into(), more: "Shown in the bar, the island and the weather widget.", done: true }) }
+                        all.push(Item::Field { slot: 0, hint: "City, for the weather" });
+                        for place in self.panel.cities.iter().take(4) {
+                            let (city, more) = place.name.split_once(", ").unwrap_or((&place.name, ""));
+                            let place = place.clone();
+                            all.push(row(signs::PLACE, city, more, act(move |a| a.live_in(&place))));
+                        }
+                        all.push(Item::Note(if !self.panel.said.is_empty() { self.panel.said.clone() } else { "Optional. The name is looked up at Open-Meteo.com, and only the place you choose is asked about.".into() }));
                     }
                     _ => {
-                        all.push(Item::Title("Good to know".into()));
-                        all.push(Item::Tip { sign: signs::SEARCH, name: keys(self.st.keys), more: if self.hotkey { "Searches apps, files and the web from anywhere." } else { "Should open the search, but another program uses it. Choose a different one in Settings." } });
-                        if self.st.bar.on { all.push(Item::Tip { sign: signs::DRAWER, name: "Windows key".into(), more: "Opens the Start menu. Hold a part of the bar to move it." }) }
-                        all.push(Item::Tip { sign: signs::WIDGET, name: "Widgets".into(), more: "Hold one to move it. The right button changes it, or adds more on an empty place." });
-                        all.push(Item::Tip { sign: signs::SETTINGS, name: "Settings".into(), more: "Behind the icon beside the clock, and in every menu of the right button." });
+                        all.push(Item::Title("Try it once".into()));
+                        all.push(Item::Tip { sign: signs::SEARCH, name: format!("Press {}", keys(self.st.keys)), more: if self.hotkey { "Finds apps, files and the web from anywhere. The same keys close it." } else { "Should open the search, but another program uses it. Choose a different one in Settings." }, done: self.tried[0] });
+                        if self.st.bar.on { all.push(Item::Tip { sign: signs::DRAWER, name: "Press the Windows key".into(), more: "Opens the Start menu, with your apps and the power buttons.", done: self.tried[1] }) }
+                        all.push(Item::Tip { sign: signs::WIDGET, name: "Hold a widget to move it".into(), more: "The right button changes it. On an empty place it adds more, and leads to Settings.", done: false });
+                        all.push(Item::Switch { name: "Start with Windows", on: starts(None), go: act(|a| { starts(Some(!starts(None))); a.panel.stale = true }) });
                     }
                 }
                 all.push(Item::Dots(step as usize, STEPS as usize));
@@ -735,7 +778,7 @@ impl App {
                 all.push(Item::Switch { name: "Turn it on while a game runs", on: self.st.game_auto, go: act(|a| a.st.game_auto = !a.st.game_auto) });
                 all.push(Item::Note("The live wallpaper, the windows behind the glass and the moving bars stand still, which leaves more of the computer to the game.".into()));
                 all.push(Item::Group(signs::BELL, "Help"));
-                all.push(row(signs::AGAIN, "Show the welcome again", "", act(|a| a.open(Page::Hello(0)))));
+                all.push(row(signs::AGAIN, "Take the tour again", "", act(|a| { a.tried = [false; 2]; a.open(Page::Hello(0)) })));
                 all.push(row(signs::FLAG, "Report a problem", "Opens GitHub", act(|a| { a.close_panel(); index::open(&report()) })));
                 all.push(Item::End);
                 all.push(Item::Link { text: "Made by", name: "sharknado55", go: act(|a| { a.close_panel(); index::open("https://github.com/sharknado55") }) });
@@ -1682,9 +1725,9 @@ impl App {
                                 p.icon(signs::RIGHT, line.right() - 38.0, line.middle().1 - 12.0, 24.0, c);
                             });
                         }
-                        Item::Tip { sign, name, more } => {
-                            ui.p.fill(rect(left, y + 4.0, 44.0, 44.0), 22.0, white(0.1));
-                            ui.p.icon(sign, left + 11.0, y + 15.0, 22.0, bright(accent));
+                        Item::Tip { sign, name, more, done } => {
+                            ui.p.fill(rect(left, y + 4.0, 44.0, 44.0), 22.0, if *done { accent } else { white(0.1) });
+                            ui.p.icon(if *done { signs::CHECK } else { sign }, left + 11.0, y + 15.0, 22.0, if *done { on(accent) } else { bright(accent) });
                             ui.p.text(name, left + 58.0, y + 2.0, wide - 58.0, BODY, white(1.0), Side::Left, 1);
                             ui.p.text(more, left + 58.0, y + 2.0 + BODY.high(), wide - 58.0, SMALL, SOFT, Side::Left, 3);
                         }
@@ -1831,10 +1874,10 @@ impl App {
         self.follow_caret();
         let first = self.panel.fields[0].text.clone();
         if let Some(Page::Note(id) | Page::Widget(id) | Page::Routine(id)) = self.panel.page.filter(|p| live(*p)) { if let Some(w) = self.st.widget_mut(id) { w.text = first } }
-        if let Some(Page::City(_)) = self.panel.page {
+        if let Some(Page::City(_) | Page::Hello(CITY)) = self.panel.page {
             self.panel.turn += 1;
             let turn = self.panel.turn;
-            self.after(450, act(move |a| if a.panel.turn == turn && matches!(a.panel.page, Some(Page::City(_))) { a.ask_city() }));
+            self.after(450, act(move |a| if a.panel.turn == turn && matches!(a.panel.page, Some(Page::City(_) | Page::Hello(CITY))) { a.ask_city() }));
         }
     }
 
@@ -1893,7 +1936,7 @@ impl App {
             VK_RETURN => match (self.panel.focus, self.panel.page, self.panel.slot) {
                 (_, Some(Page::Task(_)), Some(1)) if !self.panel.fields[1].text.trim().is_empty() => self.add_step(),
                 (_, Some(Page::Task(_)), Some(_)) => { self.keep_task(); self.close_panel() }
-                (_, Some(Page::City(_)), Some(_)) => self.ask_city(),
+                (_, Some(Page::City(_) | Page::Hello(CITY)), Some(_)) => self.ask_city(),
                 (_, Some(Page::Routine(_)), Some(1)) => self.add_daily(),
                 (_, Some(Page::Apps(id)), Some(_)) => if let Some(app) = self.found_apps(id).first().filter(|_| !self.panel.fields[0].text.trim().is_empty()) { let app = app.clone(); self.add_app(id, &app) },
                 (_, Some(Page::Keep), Some(_)) => self.keep_setup(),

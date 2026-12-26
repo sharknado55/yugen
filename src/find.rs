@@ -239,6 +239,7 @@ impl App {
             let mut at = POINT::default();
             let _ = GetCursorPos(&mut at);
             let s = self.screen_at(at.x, at.y).clone();
+            self.tries(0);
             let f = &mut self.find;
             f.area = rect(s.area.left as f32, s.area.top as f32, (s.area.right - s.area.left) as f32, (s.area.bottom - s.area.top) as f32);
             f.scale = s.scale;

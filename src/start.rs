@@ -211,6 +211,7 @@ impl App {
         if !self.st.bar.on || self.bar.ground.fullscreen { return }
         self.close_find();
         self.panel_away();
+        self.tries(1);
         let peek = self.take_peek();
         self.start.of = self.bar.who;
         if self.st.tiles.is_none() { self.st.tiles = Some(self.st.pins.iter().flatten().map(|a| Tile { name: String::new(), apps: vec![a.clone()] }).collect()) }

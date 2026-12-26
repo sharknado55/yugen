@@ -21,6 +21,7 @@ mod geo;
 mod glyph;
 mod gpu;
 mod hotkeys;
+mod install;
 mod index;
 mod isle;
 mod glow;
@@ -32,6 +33,7 @@ mod panel;
 mod player;
 mod pulse;
 mod sets;
+mod setup;
 mod shelf;
 mod mixer;
 mod wave;
@@ -252,6 +254,8 @@ pub struct App {
     pulsed: ((u64, u64), Instant),
     /// Whether somebody listens for songs already.
     listens: bool,
+    /// What was tried out in the welcome: the search and the Start menu.
+    tried: [bool; 2],
     pub sets: sets::Sets,
     /// While the wallpaper is read, and whether it has to be read once more.
     reading: (bool, bool),
@@ -1010,6 +1014,7 @@ fn main() -> Result<()> {
         return Ok(());
     } }
     remember_crashes();
+    if let Some(removes) = install::asked(&words) { return setup::run(removes) }
     unsafe {
         // Both names are from when it was called Serenity, so the old one and the new one never run side by side.
         let _lock = CreateMutexW(None, true, w!("Local\\SerenityForWindows"))?;
@@ -1036,6 +1041,7 @@ fn main() -> Result<()> {
         store::State::move_in();
         if pretended().is_empty() { panel::starts_on() }
         let new = !store::State::folder().join("state.json").exists();
+        let tour = install::wants_tour();
         let st = store::State::load();
         let screens = screens();
         let mut app = App {
@@ -1056,6 +1062,7 @@ fn main() -> Result<()> {
             pulse: Default::default(),
             pulsed: ((0, 0), Instant::now() - Duration::from_secs(2)),
             listens: false,
+            tried: [false; 2],
             sets: sets::Sets::default(),
             reading: (false, false),
             second: 99,
@@ -1107,7 +1114,7 @@ fn main() -> Result<()> {
         app.place_isle();
         if app.minds() { status::ask(status::Ask::Look) }
         if app.st.bar.on { app.set_bar(true) } else { tasks::free_strip(None); }
-        if !app.st.welcomed { app.open(panel::Page::Hello(0)) }
+        if !app.st.welcomed || tour { app.open(panel::Page::Hello(0)) }
         app.run();
         if app.st.bar.on { app.end_bar() }
         tray::remove(desk);
