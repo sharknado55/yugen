@@ -1,0 +1,442 @@
+//! Reads the wallpaper as Windows shows it, and makes glass and an accent from it. The sums are those of `Frost.kt` in serenity-kit.
+
+use crate::geo::{rect, Rect};
+use crate::gpu::{pcw, rgb, wide, Color, Gpu};
+use crate::store::{Glass, Look};
+use windows::core::{Result, PCWSTR};
+use windows::Win32::Foundation::{GENERIC_READ, RECT};
+use windows::Win32::Graphics::{Direct3D11::ID3D11ShaderResourceView, Imaging::*};
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FIT, DWPOS_FILL, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE};
+
+const SHRINK: usize = 10;
+/// How light glass may be on average, and where it begins to hold back bright parts.
+const GLASS: f32 = 0.42;
+const BRIGHT: f32 = 0.46;
+const HUES: usize = 36;
+const NEUTRAL: u32 = 0xB9C7DC;
+
+/// What glass is made from, ready to be drawn. [area] is where the picture lies on the screen, in pixels.
+pub struct Scene {
+    pub area: Rect,
+    pub clear: Option<ID3D11ShaderResourceView>,
+    pub frost: Option<ID3D11ShaderResourceView>,
+    pub accent: Color,
+    /// The accent of the wallpaper, even while another one is chosen.
+    pub natural: Color,
+    pub dim: f32,
+    pub look: Look,
+}
+
+impl Scene {
+    pub fn empty(look: Look) -> Scene { Scene { area: rect(0.0, 0.0, 1.0, 1.0), clear: None, frost: None, accent: rgb(crate::store::PURPLE, 1.0), natural: rgb(crate::store::PURPLE, 1.0), dim: 1.0, look } }
+
+    pub fn new(gpu: &Gpu, raw: &Raw, look: Look) -> Result<Scene> {
+        let mut scene = Scene {
+            area: rect(raw.x as f32, raw.y as f32, raw.w as f32, raw.h as f32),
+            clear: if raw.pixels.is_empty() { None } else { Some(gpu.picture(raw.cw as u32, raw.ch as u32, &raw.pixels)?) },
+            frost: Some(gpu.picture(raw.fw as u32, raw.fh as u32, &raw.frost)?),
+            accent: raw.accent,
+            natural: raw.accent,
+            dim: raw.dim,
+            look: Look::default(),
+        };
+        scene.set(look);
+        Ok(scene)
+    }
+
+    /// Everything of a look that needs no new pictures.
+    pub fn set(&mut self, look: Look) {
+        self.accent = look.accent.map_or(self.natural, |c| rgb(c, 1.0));
+        self.look = look;
+    }
+}
+
+/// The wallpaper of all screens as pixels in memory: blue, green, red and one unused byte.
+pub struct Raw {
+    pub x: i32,
+    pub y: i32,
+    pub w: usize,
+    pub h: usize,
+    /// What clear glass shows, smaller where it is blurred. Empty when there is no clear glass.
+    pub pixels: Vec<u8>,
+    pub cw: usize,
+    pub ch: usize,
+    pub fw: usize,
+    pub fh: usize,
+    pub frost: Vec<u8>,
+    pub accent: Color,
+    pub dim: f32,
+}
+
+fn text(from: windows::core::PWSTR) -> String {
+    unsafe {
+        let s = from.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(from.0 as *const _));
+        s
+    }
+}
+
+/// The copy that Windows keeps of the wallpaper it shows.
+pub fn kept() -> String { format!("{}\\Microsoft\\Windows\\Themes\\TranscodedWallpaper", std::env::var("APPDATA").unwrap_or_default()) }
+
+/// Another picture instead of the wallpaper, while trying things out.
+pub static INSTEAD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// One picture as if it were the wallpaper of a screen of this size.
+pub fn picture(file: &str, w: i32, h: i32, look: &Look) -> Option<Raw> {
+    let all = RECT { left: 0, top: 0, right: w, bottom: h };
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    lay(file, all, all, all, DWPOS_FILL, &mut pixels, w as usize).ok()?;
+    Some(made(all, pixels, look, true))
+}
+
+/// Takes a while, so not for the thread that draws. [all] is the area of all screens together, [clear] whether there is any clear glass.
+pub fn read(all: RECT, look: &Look, clear: bool) -> Raw {
+    let (w, h) = ((all.right - all.left).max(1) as usize, (all.bottom - all.top).max(1) as usize);
+    let mut pixels = vec![0u8; w * h * 4];
+    unsafe {
+        if let Ok(shell) = CoCreateInstance::<_, IDesktopWallpaper>(&DesktopWallpaper, None, CLSCTX_ALL) {
+            let back = shell.GetBackgroundColor().map(|c| c.0).unwrap_or(0);
+            for p in pixels.chunks_exact_mut(4) { p.copy_from_slice(&[(back >> 16) as u8, (back >> 8) as u8, back as u8, 255]) }
+            let position = shell.GetPosition().unwrap_or(DESKTOP_WALLPAPER_POSITION(4));
+            for i in 0..shell.GetMonitorDevicePathCount().unwrap_or(0) {
+                let Ok(id) = shell.GetMonitorDevicePathAt(i).map(text) else { continue };
+                let id = wide(&id);
+                // Screens that are switched off have no place.
+                let Ok(place) = shell.GetMonitorRECT(pcw(&id)) else { continue };
+                if place.right <= place.left { continue }
+                let file = shell.GetWallpaper(pcw(&id)).map(text).unwrap_or_default();
+                // Without a picture there is only the plain colour.
+                if file.is_empty() { continue }
+                for file in [file, kept()] {
+                    if lay(&file, place, if position == DWPOS_SPAN { all } else { place }, all, position, &mut pixels, w).is_ok() { break }
+                }
+            }
+        }
+    }
+    let instead = INSTEAD.lock().unwrap().clone();
+    for s in crate::pretended() { let _ = lay(&instead.clone().or(std::env::var("SERENITY_WALL").ok()).unwrap_or(kept()), s.area, s.area, all, DWPOS_FILL, &mut pixels, w); }
+    made(all, pixels, look, clear)
+}
+
+fn made(all: RECT, pixels: Vec<u8>, look: &Look, clear: bool) -> Raw {
+    let (w, h) = ((all.right - all.left).max(1) as usize, (all.bottom - all.top).max(1) as usize);
+    let raw = frost(&pixels, w, h, look.blur);
+    let (cw, ch, pixels) = if !clear { (0, 0, Vec::new()) } else if look.haze > 0.01 { haze(&pixels, w, h, look.haze) } else { (w, h, pixels) };
+    Raw { x: all.left, y: all.top, w, h, pixels, cw, ch, fw: raw.0, fh: raw.1, frost: raw.2, accent: raw.3, dim: raw.4 }
+}
+
+/// How far hazy glass blurs, in pixels, and how much smaller its picture may be for that.
+pub fn reach(by: f32) -> f32 { 1.5 + 32.0 * by.powf(1.6) }
+pub fn coarse(by: f32) -> u32 { ((reach(by) / 1.5) as u32).clamp(2, 8) }
+
+/// The size of the picture that frost is made from.
+pub fn small(w: usize, h: usize) -> (usize, usize) { ((w / SHRINK).max(1), (h / SHRINK).max(1)) }
+
+/// A part of the screen with whatever is there, ready for glass.
+pub fn behind(a: RECT, pixels: &[u8], look: &Look) -> Raw { made(a, pixels.to_vec(), look, look.glass == Glass::Liquid) }
+
+/// The same from a picture of half the size, for a whole desktop that moves.
+pub fn behind_half(a: RECT, pixels: Vec<u8>, w: usize, h: usize, look: &Look) -> Raw {
+    let f = frost(&pixels, w, h, look.blur);
+    let far = if look.haze > 0.01 { reach(look.haze) / 2.0 } else { 0.0 };
+    // Half the size is a little out of focus already.
+    let (cw, ch, pixels) = if look.glass != Glass::Liquid { (0, 0, Vec::new()) } else if far < 2.2 { (w, h, pixels) } else { hazed(&pixels, w, h, far, ((far / 1.5) as usize).clamp(2, 8)) };
+    Raw { x: a.left, y: a.top, w: (a.right - a.left) as usize, h: (a.bottom - a.top) as usize, pixels, cw, ch, fw: f.0, fh: f.1, frost: f.2, accent: f.3, dim: f.4 }
+}
+
+/// Four pixels become one.
+pub fn halve(from: &[u8], w: usize, h: usize, to: &mut Vec<u8>) -> (usize, usize) {
+    let (hw, hh) = (w / 2, h / 2);
+    to.clear();
+    to.reserve(hw * hh * 4);
+    for y in 0..hh {
+        let (a, b) = (&from[y * 2 * w * 4..][..hw * 8], &from[(y * 2 + 1) * w * 4..][..hw * 8]);
+        for (a, b) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
+            let mix = |i: usize| ((a[i] as u16 + a[i + 4] as u16 + b[i] as u16 + b[i + 4] as u16 + 2) >> 2) as u8;
+            to.extend_from_slice(&[mix(0), mix(1), mix(2), 255]);
+        }
+    }
+    (hw, hh)
+}
+
+/// The wallpaper a little out of focus. A blurred picture has no small details, so it can be smaller too.
+fn haze(pixels: &[u8], w: usize, h: usize, by: f32) -> (usize, usize, Vec<u8>) { hazed(pixels, w, h, reach(by), coarse(by) as usize) }
+
+fn hazed(pixels: &[u8], w: usize, h: usize, far: f32, k: usize) -> (usize, usize, Vec<u8>) {
+    let (cw, ch) = ((w / k).max(1), (h / k).max(1));
+    let mut out = vec![255u8; cw * ch * 4];
+    let radius = (((4.0 * (far / k as f32).powi(2) + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as usize;
+    for c in 0..3 {
+        let mut values = vec![0f32; cw * ch];
+        for y in 0..ch { for x in 0..cw {
+            let mut sum = 0u32;
+            for yy in y * k..(y + 1) * k { for xx in x * k..(x + 1) * k { sum += pixels[(yy.min(h - 1) * w + xx.min(w - 1)) * 4 + c] as u32 } }
+            values[y * cw + x] = sum as f32 / (k * k) as f32;
+        } }
+        for _ in 0..3 {
+            blur(&mut values, ch, cw, 1, cw, radius);
+            blur(&mut values, cw, ch, cw, 1, radius);
+        }
+        for (p, v) in out.chunks_exact_mut(4).zip(&values) { p[c] = v.round().min(255.0) as u8 }
+    }
+    (cw, ch, out)
+}
+
+/// Whether [now] needs other pictures than [before].
+pub fn differs(now: &Look, before: &Look) -> bool { (now.haze, now.blur) != (before.haze, before.blur) || (now.glass == Glass::Liquid) != (before.glass == Glass::Liquid) }
+
+/// Puts one picture where Windows would. [over] is what it is fitted to, [place] the screen it is cut to.
+fn lay(file: &str, place: RECT, over: RECT, all: RECT, position: DESKTOP_WALLPAPER_POSITION, pixels: &mut [u8], w: usize) -> Result<()> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)?;
+        let name = wide(file);
+        let frame = wic.CreateDecoderFromFilename(PCWSTR(name.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetFrame(0)?;
+        let (mut pw, mut ph) = (0, 0);
+        frame.GetSize(&mut pw, &mut ph)?;
+        let (ow, oh) = ((over.right - over.left) as f32, (over.bottom - over.top) as f32);
+        let (sx, sy) = scale(position, pw as f32, ph as f32, ow, oh);
+        let (nw, nh) = (((pw as f32 * sx).round() as u32).max(1), ((ph as f32 * sy).round() as u32).max(1));
+        let scaler = wic.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, nw, nh, if nw < pw { WICBitmapInterpolationModeFant } else { WICBitmapInterpolationModeCubic })?;
+        let plain = wic.CreateFormatConverter()?;
+        plain.Initialize(&scaler, &GUID_WICPixelFormat32bppBGR, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        let tiled = position == DWPOS_TILE;
+        let (left, top) = if tiled { (over.left, over.top) } else { (over.left + (ow as i32 - nw as i32).div_euclid(2), over.top + (oh as i32 - nh as i32).div_euclid(2)) };
+        let mut ty = top;
+        loop {
+            let mut tx = left;
+            loop {
+                let (x0, y0) = (tx.max(place.left).max(all.left), ty.max(place.top).max(all.top));
+                let (x1, y1) = ((tx + nw as i32).min(place.right).min(all.right), (ty + nh as i32).min(place.bottom).min(all.bottom));
+                if x1 > x0 && y1 > y0 {
+                    let from = WICRect { X: x0 - tx, Y: y0 - ty, Width: x1 - x0, Height: y1 - y0 };
+                    let start = ((y0 - all.top) as usize * w + (x0 - all.left) as usize) * 4;
+                    let end = start + ((y1 - y0 - 1) as usize * w + (x1 - x0) as usize) * 4;
+                    plain.CopyPixels(&from, w as u32 * 4, &mut pixels[start..end])?;
+                }
+                tx += nw as i32;
+                if !tiled || tx >= place.right { break }
+            }
+            ty += nh as i32;
+            if !tiled || ty >= place.bottom { break }
+        }
+        Ok(())
+    }
+}
+
+pub enum From<'a> { File(&'a str), Bytes(&'a [u8]) }
+
+/// Any picture, turned upright and not larger than [most] on its longer side.
+pub fn load(from: From, most: u32) -> Result<crate::index::Picture> {
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_ALL)?;
+        let frame = match from {
+            From::File(name) => wic.CreateDecoderFromFilename(PCWSTR(wide(name).as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?,
+            From::Bytes(bytes) => { let s = wic.CreateStream()?; s.InitializeFromMemory(bytes)?; wic.CreateDecoderFromStream(&s, std::ptr::null(), WICDecodeMetadataCacheOnLoad)? }
+        }.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h)?;
+        let by = (most as f32 / w.max(h).max(1) as f32).min(1.0);
+        let (w, h) = (((w as f32 * by).round() as u32).max(1), ((h as f32 * by).round() as u32).max(1));
+        let scaler = wic.CreateBitmapScaler()?;
+        scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeFant)?;
+        let plain = wic.CreateFormatConverter()?;
+        plain.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+        // Cameras save which way they were held.
+        let turn = (|| -> Result<u16> {
+            let mut value = windows::core::PROPVARIANT::default();
+            frame.GetMetadataQueryReader()?.GetMetadataByName(windows::core::w!("/app1/ifd/{ushort=274}"), &mut value)?;
+            u16::try_from(&value)
+        })().unwrap_or(1);
+        let turn = match turn { 3 => WICBitmapTransformRotate180, 6 => WICBitmapTransformRotate90, 8 => WICBitmapTransformRotate270, _ => WICBitmapTransformRotate0 };
+        // Turning needs all of it in memory, or it reads every column anew.
+        let all = wic.CreateBitmapFromSource(&plain, WICBitmapCacheOnLoad)?;
+        let turned = wic.CreateBitmapFlipRotator()?;
+        turned.Initialize(&all, turn)?;
+        let (mut w, mut h) = (0, 0);
+        turned.GetSize(&mut w, &mut h)?;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        turned.CopyPixels(std::ptr::null(), w * 4, &mut pixels)?;
+        Ok((w, h, pixels))
+    }
+}
+
+fn scale(position: DESKTOP_WALLPAPER_POSITION, pw: f32, ph: f32, w: f32, h: f32) -> (f32, f32) {
+    match position {
+        DWPOS_CENTER | DWPOS_TILE => (1.0, 1.0),
+        DWPOS_STRETCH => (w / pw, h / ph),
+        DWPOS_FIT => ((w / pw).min(h / ph), (w / pw).min(h / ph)),
+        _ => ((w / pw).max(h / ph), (w / pw).max(h / ph)),
+    }
+}
+
+fn light(p: &[u8]) -> f32 { (0.299 * p[2] as f32 + 0.587 * p[1] as f32 + 0.114 * p[0] as f32) / 255.0 }
+
+type Frost = (usize, usize, Vec<u8>, Color, f32);
+
+/// A small blurred copy, the accent, and how much clear glass is darkened.
+fn frost(pixels: &[u8], w: usize, h: usize, by: f32) -> Frost {
+    let (fw, fh) = self::small(w, h);
+    let mut small = vec![0u8; fw * fh * 4];
+    let mut busy = vec![0f32; fw * fh];
+    for y in 0..fh {
+        for x in 0..fw {
+            let (x0, x1, y0, y1) = (x * w / fw, ((x + 1) * w / fw).max(x * w / fw + 1), y * h / fh, ((y + 1) * h / fh).max(y * h / fh + 1));
+            let mut sum = [0u32; 3];
+            for yy in y0..y1 { for p in pixels[(yy * w + x0) * 4..(yy * w + x1) * 4].chunks_exact(4) { for c in 0..3 { sum[c] += p[c] as u32 } } }
+            let n = ((x1 - x0) * (y1 - y0)) as u32;
+            for c in 0..3 { small[(y * fw + x) * 4 + c] = (sum[c] / n) as u8 }
+            // How far the light of each pixel is from the light around it. Every other line is enough.
+            let middle = light(&small[(y * fw + x) * 4..]);
+            let (mut far, mut count) = (0.0, 0.0);
+            for yy in (y0..y1).step_by(2) { for p in pixels[(yy * w + x0) * 4..(yy * w + x1) * 4].chunks_exact(4) { far += (light(p) - middle).abs(); count += 1.0 } }
+            busy[y * fw + x] = far / count;
+        }
+    }
+    for (p, b) in small.chunks_exact_mut(4).zip(&busy) { p[3] = (b * 255.0).min(255.0) as u8 }
+    let s = soft(small, fw, fh, by);
+    (fw, fh, s.pixels, s.accent, s.dim)
+}
+
+/// Frost, and what else is known about a picture once it is made.
+pub struct Soft { pub w: usize, pub h: usize, pub pixels: Vec<u8>, pub accent: Color, pub dim: f32 }
+
+/// Makes frost of a small picture whose alpha says how busy it is there.
+pub fn soft(mut small: Vec<u8>, fw: usize, fh: usize, by: f32) -> Soft {
+    let mut busy: Vec<f32> = small.chunks_exact(4).map(|p| p[3] as f32).collect();
+    let average = small.chunks_exact(4).map(light).sum::<f32>() / (fw * fh) as f32;
+    let accent = accent(&small);
+    let most = if average > GLASS { GLASS / average } else { 2.2 };
+    soften(&mut small, fw, fh, (3.0 + 33.0 * by * by).round() as usize, most);
+    for _ in 0..2 {
+        blur(&mut busy, fh, fw, 1, fw, 5);
+        blur(&mut busy, fw, fh, fw, 1, 5);
+    }
+    for (p, b) in small.chunks_exact_mut(4).zip(&busy) { p[3] = b.min(255.0) as u8 }
+    Soft { w: fw, h: fh, pixels: small, accent, dim: most.min(1.0) }
+}
+
+fn accent(pixels: &[u8]) -> Color {
+    let count = (pixels.len() / 4) as f32;
+    let mut strength = [0f32; HUES];
+    let (mut vivid, mut all) = (0f32, 0f32);
+    for p in pixels.chunks_exact(4) {
+        let (b, g, r) = (p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
+        let most = r.max(g).max(b);
+        let chroma = most - r.min(g).min(b);
+        all += chroma;
+        if chroma < 0.06 { continue }
+        if chroma > 0.22 { vivid += 1.0 }
+        let hue = if most == r { ((g - b) / chroma).rem_euclid(6.0) } else if most == g { (b - r) / chroma + 2.0 } else { (r - g) / chroma + 4.0 };
+        strength[(hue / 6.0 * HUES as f32) as usize % HUES] += chroma * chroma;
+    }
+    // A small bright spot in a grey picture is enough, and so is a light tint over all of it. Less than that is grey.
+    if vivid < count * 0.008 && all / count < 0.075 { return rgb(NEUTRAL, 1.0) }
+    let near = |i: usize, by: usize| strength[(i + by) % HUES];
+    let around = |i: usize| near(i, HUES - 1) + near(i, 0) + near(i, 1);
+    let best = (0..HUES).max_by(|a, b| around(*a).total_cmp(&around(*b))).unwrap_or(0);
+    let hue = (best as f32 + 0.5 + (near(best, 1) - near(best, HUES - 1)) / around(best).max(1e-6)) * 360.0 / HUES as f32;
+    hsl(hue.rem_euclid(360.0), if vivid > count * 0.05 { 0.85 } else { 0.65 }, 0.58)
+}
+
+pub fn hsl(h: f32, s: f32, l: f32) -> Color {
+    let a = s * l.min(1.0 - l);
+    let part = |n: f32| { let k = (n + h / 30.0) % 12.0; l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0) };
+    Color { r: part(0.0), g: part(8.0), b: part(4.0), a: 1.0 }
+}
+
+/// Three box blurs look like a real one, and share [reach] between them. Then dark pictures are lifted so the glass can glow.
+fn soften(pixels: &mut [u8], w: usize, h: usize, reach: usize, most: f32) {
+    let mut channels: Vec<Vec<f32>> = (0..3).map(|c| pixels.chunks_exact(4).map(|p| p[c] as f32).collect()).collect();
+    for values in &mut channels {
+        for i in 0..3 {
+            blur(values, h, w, 1, w, (reach + i) / 3);
+            blur(values, w, h, w, 1, (reach + i) / 3);
+        }
+    }
+    let mut lights: Vec<f32> = (0..w * h).map(|i| channels[0][i].max(channels[1][i]).max(channels[2][i])).collect();
+    lights.sort_by(f32::total_cmp);
+    let lift = (165.0 / lights[(lights.len() as f32 * 0.95) as usize].max(1.0)).clamp(most.min(1.0), most);
+    for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
+        let bright = (0.299 * channels[2][i] + 0.587 * channels[1][i] + 0.114 * channels[0][i]) * lift / 255.0;
+        let held = if bright > BRIGHT { lift * (BRIGHT + (bright - BRIGHT) * 0.3) / bright } else { lift };
+        for c in 0..3 { p[c] = (channels[c][i] * held).min(255.0) as u8 }
+        p[3] = 255;
+    }
+}
+
+fn blur(values: &mut [f32], lines: usize, length: usize, step: usize, next: usize, radius: usize) {
+    let mut line = vec![0f32; length];
+    for n in 0..lines {
+        let start = n * next;
+        for i in 0..length { line[i] = values[start + i * step] }
+        let mut sum: f32 = (0..=2 * radius).map(|i| line[i.saturating_sub(radius).min(length - 1)]).sum();
+        for i in 0..length {
+            values[start + i * step] = sum / (2 * radius + 1) as f32;
+            sum += line[(i + radius + 1).min(length - 1)] - line[i.saturating_sub(radius)];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(b: u8, g: u8, r: u8) -> Vec<u8> { [b, g, r, 255].repeat(200 * 100) }
+
+    #[test]
+    fn half_the_size_shows_the_same() {
+        let pixels: Vec<u8> = (0..80 * 40).flat_map(|i| [(i % 80) as u8 * 3, 40, 200, 0]).collect();
+        let mut half = Vec::new();
+        assert_eq!(halve(&pixels, 80, 40, &mut half), (40, 20));
+        assert_eq!((&half[..4], &half[39 * 4..40 * 4]), (&[2u8, 40, 200, 255][..], &[236u8, 40, 200, 255][..]));
+        let a = RECT { left: 5, top: 7, right: 85, bottom: 47 };
+        for haze in [0.0, 0.3, 1.0] {
+            let look = Look { glass: Glass::Liquid, haze, ..Look::default() };
+            let (small, whole) = (behind_half(a, half.clone(), 40, 20, &look), behind(a, &pixels, &look));
+            assert_eq!((small.x, small.y, small.w, small.h), (whole.x, whole.y, whole.w, whole.h));
+            assert!((small.dim - whole.dim).abs() < 0.05);
+            let mid = |r: &Raw| r.pixels[(r.ch / 2 * r.cw + r.cw / 2) * 4] as i32;
+            assert!((mid(&small) - mid(&whole)).abs() < 16, "{haze}: {} {}", mid(&small), mid(&whole));
+        }
+    }
+
+    #[test]
+    fn grey_gets_a_neutral_accent() { assert_eq!(frost(&plain(90, 90, 90), 200, 100, 0.4).3, rgb(NEUTRAL, 1.0)) }
+
+    #[test]
+    fn blue_stays_blue() {
+        let c = frost(&plain(200, 60, 20), 200, 100, 0.4).3;
+        assert!(c.b > c.r && c.b > c.g);
+    }
+
+    #[test]
+    fn bright_pictures_are_darkened() {
+        let (_, _, small, _, dim) = frost(&plain(250, 250, 250), 200, 100, 0.4);
+        assert!(light(&small[..4]) < 0.47 && dim < 0.5);
+    }
+
+    #[test]
+    fn haze_softens_and_keeps_the_light() {
+        let half: Vec<u8> = (0..200 * 100).flat_map(|i| if i % 200 < 100 { [255, 255, 255, 255] } else { [0, 0, 0, 255] }).collect();
+        for by in [0.02, 0.4, 1.0] {
+            let (w, h, out) = haze(&half, 200, 100, by);
+            let line = &out[(h / 2) * w * 4..][..w * 4];
+            assert!(line.chunks_exact(4).any(|p| (60..200).contains(&p[0])), "{by}");
+            let all = out.chunks_exact(4).map(|p| p[0] as f32).sum::<f32>() / (w * h) as f32;
+            assert!((all - 127.5).abs() < 6.0, "{by} {all}");
+        }
+    }
+
+    #[test]
+    fn details_count_as_busy() {
+        let dots: Vec<u8> = (0..200 * 100).flat_map(|i| if i % 3 == 0 { [255, 255, 255, 255] } else { [0, 0, 0, 255] }).collect();
+        assert!(frost(&dots, 200, 100, 0.4).2[3] > 60);
+        assert_eq!(frost(&plain(90, 200, 90), 200, 100, 0.4).2[3], 0);
+    }
+
+    #[test]
+    fn a_picture_fills_the_screen() { assert_eq!(scale(DESKTOP_WALLPAPER_POSITION(4), 1000.0, 1000.0, 1920.0, 1080.0), (1.92, 1.92)) }
+}

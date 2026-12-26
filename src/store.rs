@@ -1,0 +1,825 @@
+//! What Yugen remembers, in one file.
+
+use crate::{day, signs};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::{fs, path::{Path, PathBuf}, sync::Mutex};
+use crate::geo::{rect, Rect};
+use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_ITIME};
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum Kind { Focus, Todo, Timer, Water, Weather, Clock, Calendar, Note, Countdown, Routine, Done, Photo, Music, System, Apps, Search, Waves }
+
+impl Kind {
+    pub const ALL: [Kind; 17] = [
+        Kind::Focus, Kind::Clock, Kind::Calendar, Kind::Todo, Kind::Routine, Kind::Done, Kind::Timer, Kind::Countdown,
+        Kind::Note, Kind::Water, Kind::Weather, Kind::Music, Kind::Waves, Kind::Photo, Kind::Apps, Kind::Search, Kind::System,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Focus => "Focus", Kind::Todo => "To-do", Kind::Timer => "Focus timer", Kind::Water => "Water", Kind::Weather => "Weather",
+            Kind::Clock => "Clock", Kind::Calendar => "Calendar", Kind::Note => "Note", Kind::Countdown => "Countdown", Kind::Routine => "Routine",
+            Kind::Done => "Done today", Kind::Photo => "Photo", Kind::Music => "Music", Kind::System => "Computer", Kind::Apps => "Apps", Kind::Search => "Search", Kind::Waves => "Sound waves",
+        }
+    }
+
+    pub fn sign(self) -> &'static str {
+        match self {
+            Kind::Focus => signs::FLAG, Kind::Todo => signs::LIST, Kind::Timer => signs::TIMER, Kind::Water => signs::DROP, Kind::Weather => signs::WEATHER,
+            Kind::Clock => signs::CLOCK, Kind::Calendar => signs::CALENDAR, Kind::Note => signs::NOTE, Kind::Countdown => signs::HOURGLASS, Kind::Routine => signs::ROUTINE,
+            Kind::Done => signs::DONE, Kind::Photo => signs::PHOTO, Kind::Music => signs::MUSIC, Kind::System => signs::GAUGE, Kind::Apps => signs::APPS, Kind::Search => signs::SEARCH, Kind::Waves => signs::WAVE,
+        }
+    }
+
+    /// Whether everything on it can be made larger at once. The others fill their room by themselves, or have a size for their words.
+    pub fn grows(self) -> bool { matches!(self, Kind::Timer | Kind::Water | Kind::Weather | Kind::Routine | Kind::Done | Kind::Music) }
+
+    /// Columns and rows it takes when it is new, and the fewest it can have.
+    pub fn size(self) -> ((i32, i32), (i32, i32)) {
+        match self {
+            Kind::Focus => ((6, 4), (3, 2)),
+            Kind::Todo => ((4, 3), (2, 2)),
+            Kind::Timer | Kind::Countdown => ((4, 2), (2, 2)),
+            Kind::Water | Kind::Weather => ((2, 2), (2, 2)),
+            Kind::Clock => ((4, 2), (2, 1)),
+            Kind::Calendar => ((3, 3), (3, 3)),
+            Kind::Note | Kind::Photo => ((3, 3), (1, 1)),
+            Kind::Routine | Kind::Done => ((3, 3), (2, 2)),
+            Kind::Music => ((4, 2), (2, 1)),
+            Kind::System => ((4, 2), (1, 1)),
+            Kind::Apps => ((4, 1), (1, 1)),
+            Kind::Search => ((5, 1), (2, 1)),
+            Kind::Waves => ((4, 1), (1, 1)),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Place {
+    pub name: String,
+    pub lat: f64,
+    pub lon: f64,
+}
+
+/// One widget. Its place is in dp from the top left of the free area of its screen.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct Widget {
+    pub id: u32,
+    pub kind: Kind,
+    /// The name of its screen. Empty is the main one.
+    pub screen: String,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+
+    // Choices. Each widget reads only its own.
+    pub clock: bool,
+    pub date: bool,
+    pub task: bool,
+    pub also: bool,
+    pub middle: bool,
+    pub face: u8,
+    pub whole: Option<bool>,
+    /// The size of its words, in percent.
+    pub words: u16,
+    pub one: bool,
+    pub count: bool,
+    pub minutes: u16,
+    pub goal: u16,
+    pub place: Option<Place>,
+    pub fahrenheit: bool,
+    pub hours: bool,
+    pub days: bool,
+    pub seconds: bool,
+    /// What is written in a note, or what is counted down to.
+    pub text: String,
+    /// The day that is counted down to, such as 2026-12-31.
+    pub day: String,
+    pub picture: String,
+    pub apps: Vec<crate::index::App>,
+    pub names: bool,
+    /// The steps of a routine, and those that were ticked on [day].
+    pub steps: Vec<String>,
+    pub ticked: Vec<String>,
+
+    // Its own look.
+    /// 0 like everywhere, 1 clear, 2 frosted, 3 none at all.
+    pub glass: u8,
+    pub tint: Option<u32>,
+    /// How strong the tint is and how dark the glass, in percent.
+    pub strong: u8,
+    pub dark: u8,
+    /// How round its corners are, in percent. Nothing is like everywhere.
+    pub round: Option<u8>,
+    /// The colour of what is written on it: 0 white, 1 the accent, 2 black.
+    pub ink: u8,
+}
+
+impl Default for Widget {
+    fn default() -> Self {
+        Widget {
+            id: 0, kind: Kind::Focus, screen: String::new(), x: 0.0, y: 0.0, w: 0.0, h: 0.0,
+            clock: true, date: true, task: true, also: false, middle: false, face: 0, whole: None, words: 100,
+            one: true, count: true, minutes: 25, goal: 8, place: None, fahrenheit: false, hours: true, days: true, seconds: false,
+            text: String::new(), day: String::new(), picture: String::new(), apps: Vec::new(), names: false, steps: Vec::new(), ticked: Vec::new(),
+            glass: 0, tint: None, strong: 45, dark: 0, round: None, ink: 0,
+        }
+    }
+}
+
+/// The small steps of a task that are left, and how many are done.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct Task {
+    pub name: String,
+    pub done: usize,
+    pub steps: Vec<String>,
+}
+
+impl Task {
+    /// What to do now: the next small step, or the task itself.
+    pub fn now(&self) -> &str { self.steps.first().unwrap_or(&self.name) }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum Glass {
+    Liquid,
+    Frosted,
+    /// No glass, only a dark pane.
+    Plain,
+    /// Even tones of the accent, without anything that shines through.
+    Material,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub enum Icons { White, Accent, Colour }
+
+/// How everything looks. The numbers go from 0 to 1 unless it says otherwise.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Look {
+    pub glass: Glass,
+    /// Frosted glass that bends light at its edges like the liquid one.
+    pub real: bool,
+    /// Whether the programs behind glass can be seen in it, not only the wallpaper.
+    pub through: bool,
+    /// How much clear glass is blurred, and how much frost is.
+    pub haze: f32,
+    pub blur: f32,
+    /// Bending, shine and colours: 0.5 is how they were made.
+    pub bend: f32,
+    pub shine: f32,
+    pub rainbow: f32,
+    pub vivid: f32,
+    pub dark: f32,
+    pub stain: f32,
+    /// How round widgets and panels are: 0.5 is how they were made.
+    pub round: f32,
+    /// The accent. Nothing takes it from the wallpaper.
+    pub accent: Option<u32>,
+    /// The name of the font. Nothing is Google Sans Flex.
+    pub font: String,
+    pub icons: Icons,
+    /// How fast things move: 0.5 is how they were made, 0 is not at all.
+    pub speed: f32,
+}
+
+/// The colour of Yugen.
+pub const PURPLE: u32 = 0xA77BFF;
+
+impl Default for Look {
+    fn default() -> Self {
+        Look { glass: Glass::Liquid, real: false, through: true, haze: 0.0, blur: 0.4, bend: 0.5, shine: 0.5, rainbow: 0.5, vivid: 0.5, dark: 0.0, stain: 0.0, round: 0.5, accent: Some(PURPLE), font: String::new(), icons: Icons::White, speed: 0.5 }
+    }
+}
+
+impl Look {
+    /// Numbers from a file may be anything.
+    pub fn checked(mut self) -> Look {
+        for n in [&mut self.haze, &mut self.blur, &mut self.bend, &mut self.shine, &mut self.rainbow, &mut self.vivid, &mut self.dark, &mut self.stain, &mut self.round, &mut self.speed] {
+            *n = if n.is_finite() { n.clamp(0.0, 1.0) } else { 0.5 };
+        }
+        self
+    }
+}
+
+/// Something that can stand in the bar.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Part { Start, Search, Task, Apps, Hidden, Bell, Net, Sound, Battery, Clock, Music, Weather, Chip, Keys, Views, Desktop, Snip, Files, Trash, Settings, Power }
+
+impl Part {
+    pub const ALL: [Part; 21] = [
+        Part::Start, Part::Search, Part::Task, Part::Apps, Part::Hidden, Part::Bell, Part::Net, Part::Sound, Part::Battery, Part::Clock, Part::Music,
+        Part::Weather, Part::Chip, Part::Keys, Part::Views, Part::Desktop, Part::Snip, Part::Files, Part::Trash, Part::Settings, Part::Power,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Part::Start => "Start", Part::Search => "Search", Part::Task => "The one task", Part::Apps => "Apps", Part::Hidden => "Hidden icons", Part::Bell => "Notifications",
+            Part::Net => "Network", Part::Sound => "Sound", Part::Battery => "Battery", Part::Clock => "Clock", Part::Music => "Music", Part::Weather => "Weather",
+            Part::Chip => "Processor", Part::Keys => "Keyboard language", Part::Views => "Open windows", Part::Desktop => "Show desktop", Part::Snip => "Screenshot",
+            Part::Files => "Downloads", Part::Trash => "Recycle bin", Part::Settings => "Settings", Part::Power => "Power",
+        }
+    }
+
+    pub fn sign(self) -> &'static str {
+        match self {
+            Part::Start => signs::DRAWER, Part::Search => signs::SEARCH, Part::Task => signs::FLAG, Part::Apps => signs::APPS, Part::Hidden => signs::UP, Part::Bell => signs::BELL,
+            Part::Net => signs::WIFI, Part::Sound => signs::SOUND, Part::Battery => signs::BATTERY, Part::Clock => signs::CLOCK, Part::Music => signs::MUSIC, Part::Weather => signs::WEATHER,
+            Part::Chip => signs::CHIP, Part::Keys => signs::KEYS, Part::Views => signs::VIEWS, Part::Desktop => signs::DESKTOP, Part::Snip => signs::SNIP,
+            Part::Files => signs::FOLDER, Part::Trash => signs::REMOVE, Part::Settings => signs::SETTINGS, Part::Power => signs::QUIT,
+        }
+    }
+}
+
+/// The edge of the screen the bar is at. In its own measures the bar always lies the same way: the first number goes along that
+/// edge, the second one ends at it.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub enum Edge { #[default] Bottom, Top, Left, Right }
+
+impl Edge {
+    pub const ALL: [Edge; 4] = [Edge::Bottom, Edge::Top, Edge::Left, Edge::Right];
+
+    /// The bar stands upright.
+    pub fn side(self) -> bool { matches!(self, Edge::Left | Edge::Right) }
+
+    /// From the measures of the bar to those of its window, which reaches [deep] into the screen.
+    pub fn out(self, r: Rect, deep: f32) -> Rect {
+        match self {
+            Edge::Bottom => r,
+            Edge::Top => rect(r.x, deep - r.bottom(), r.w, r.h),
+            Edge::Left => rect(deep - r.bottom(), r.x, r.h, r.w),
+            Edge::Right => rect(r.y, r.x, r.h, r.w),
+        }
+    }
+
+    /// The other way.
+    pub fn back(self, x: f32, y: f32, deep: f32) -> (f32, f32) {
+        match self { Edge::Bottom => (x, y), Edge::Top => (x, deep - y), Edge::Left => (y, deep - x), Edge::Right => (y, x) }
+    }
+
+    /// The way to the edge.
+    pub fn way(self) -> (f32, f32) { match self { Edge::Bottom => (0.0, 1.0), Edge::Top => (0.0, -1.0), Edge::Left => (-1.0, 0.0), Edge::Right => (1.0, 0.0) } }
+
+    /// What of [all] is not behind [bar], up to whole pixels.
+    pub fn beside(self, all: Rect, bar: Rect) -> Rect {
+        let (mut x, mut y, mut right, mut bottom) = (all.x, all.y, all.right(), all.bottom());
+        match self { Edge::Bottom => bottom = bar.y.floor(), Edge::Top => y = bar.bottom().ceil(), Edge::Left => x = bar.right().ceil(), Edge::Right => right = bar.x.floor() }
+        rect(x, y, right - x, bottom - y)
+    }
+
+    /// Where something of this size stands that comes out of [home], in front of the bar, whose menus begin at [front].
+    pub fn front(self, front: f32, home: Rect, w: f32, h: f32, all: Rect, gap: f32) -> Rect {
+        let (x, y) = home.middle();
+        let (x, y) = match self { Edge::Bottom => (x - w / 2.0, front - h), Edge::Top => (x - w / 2.0, front), Edge::Left => (front, y - h / 2.0), Edge::Right => (front - w, y - h / 2.0) };
+        rect(x.min(all.right() - w - gap).max(all.x + gap), y.min(all.bottom() - h - gap).max(all.y + gap), w, h)
+    }
+}
+
+/// The bar in place of the taskbar, and what it shows.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Bar {
+    pub on: bool,
+    /// It goes away until the pointer is at its edge.
+    pub hides: bool,
+    pub previews: bool,
+    pub percent: bool,
+    pub date: bool,
+    pub seconds: bool,
+    /// Dots under apps that are open.
+    pub dots: bool,
+    /// Grows to the full width over a maximized window.
+    pub grows: bool,
+    /// What stands on the left, in the middle and on the right.
+    pub parts: [Vec<Part>; 3],
+    pub edge: Edge,
+    /// Its height, its distance from the edge and the size of the app icons, in dp.
+    pub high: f32,
+    pub lift: f32,
+    pub icon: f32,
+    /// How much of the screen it takes at least.
+    pub long: f32,
+    /// The space for one app, in dp.
+    pub slot: f32,
+    /// The colour of the battery: 0 the accent, 1 white, 2 green.
+    pub cell: u8,
+    /// Every screen has one, not only the main one.
+    pub every: bool,
+    /// Alt + Tab shows the windows on glass instead of the way Windows does it.
+    pub switch: bool,
+    /// What the sound looks like behind the song: 0 nothing, 1 a wave, 2 bars, 3 hills.
+    pub wave: u8,
+
+    // From before the parts could be moved. Only read, never written.
+    #[serde(skip_serializing)]
+    pub task: bool,
+    #[serde(skip_serializing)]
+    pub hidden: bool,
+    #[serde(skip_serializing)]
+    pub bell: bool,
+    #[serde(skip_serializing)]
+    pub net: bool,
+    #[serde(skip_serializing)]
+    pub sound: bool,
+    #[serde(skip_serializing)]
+    pub battery: bool,
+}
+
+impl Default for Bar {
+    fn default() -> Self {
+        Bar {
+            on: false, hides: false, previews: true, percent: true, date: true, seconds: false, dots: true, grows: true, parts: Default::default(), edge: Edge::Bottom, high: 56.0, lift: 8.0, icon: 25.0, long: 0.84, slot: 50.0, cell: 0, every: true, switch: true, wave: 1,
+            task: true, hidden: true, bell: true, net: true, sound: true, battery: true,
+        }
+    }
+}
+
+impl Bar {
+    /// Fills in the parts where a file has none yet, and holds the sizes to what can be drawn.
+    pub fn checked(mut self) -> Bar {
+        if self.parts.iter().all(Vec::is_empty) {
+            let some = |all: &[(Part, bool)]| all.iter().filter(|p| p.1).map(|p| p.0).collect();
+            self.parts = [
+                some(&[(Part::Start, true), (Part::Task, self.task)]),
+                vec![Part::Apps],
+                some(&[(Part::Hidden, self.hidden), (Part::Bell, self.bell), (Part::Net, self.net), (Part::Sound, self.sound), (Part::Battery, self.battery), (Part::Clock, true), (Part::Search, true)]),
+            ];
+            (self.task, self.hidden, self.bell, self.net, self.sound, self.battery) = (true, true, true, true, true, true);
+        }
+        let mut seen = Vec::new();
+        for side in &mut self.parts { side.retain(|p| { let new = !seen.contains(p); seen.push(*p); new }) }
+        for (n, from, to, usual) in [(&mut self.high, 44.0, 72.0, 56.0), (&mut self.lift, 0.0, 24.0, 8.0), (&mut self.icon, 18.0, 36.0, 25.0), (&mut self.long, 0.3, 1.0, 0.84), (&mut self.slot, 40.0, 70.0, 50.0)] {
+            *n = if n.is_finite() { n.clamp(from, to) } else { usual };
+        }
+        self
+    }
+
+    pub fn has(&self, part: Part) -> bool { self.parts.iter().any(|side| side.contains(&part)) }
+
+    pub fn take(&mut self, part: Part) { for side in &mut self.parts { side.retain(|p| *p != part) } }
+
+    /// Puts a part where it usually is.
+    pub fn put(&mut self, part: Part) {
+        self.take(part);
+        match part {
+            Part::Start => self.parts[0].insert(0, part),
+            Part::Task | Part::Music | Part::Weather | Part::Views | Part::Desktop | Part::Files | Part::Trash => self.parts[0].push(part),
+            Part::Apps => self.parts[1].push(part),
+            Part::Search | Part::Power | Part::Settings | Part::Snip => self.parts[2].push(part),
+            _ => self.parts[2].insert(0, part),
+        }
+    }
+}
+
+/// The dynamic island at the top of the screen.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Isle {
+    pub on: bool,
+    /// What is there while nothing is going on: 0 nothing, 1 an empty pill, 2 a pill with parts.
+    pub idle: u8,
+    pub parts: Vec<Part>,
+    pub date: bool,
+    /// It opens with a click instead of under the pointer.
+    pub click: bool,
+    /// It hides until the pointer is at the edge.
+    pub shy: bool,
+    /// 0 glass, 1 black, 2 the accent.
+    pub skin: u8,
+    /// 0 a pill that floats, 1 a notch in the edge of the screen, 2 a notch whose sides run up to the edge like a ramp.
+    pub shape: u8,
+    pub music: bool,
+    pub timer: bool,
+    /// Sound and brightness.
+    pub levels: bool,
+    pub power: bool,
+    pub size: f32,
+    /// Its distance from the edge, in dp.
+    pub lift: f32,
+    /// It keeps what is copied or dragged onto it. And the files that were laid there.
+    pub shelf: bool,
+    /// Headphones or speakers that were connected.
+    pub ears: bool,
+    pub files: Vec<String>,
+}
+
+/// Something on the shelf that stays for good.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Pin {
+    pub file: String,
+    pub text: String,
+    /// The number of a picture, which has a file of its own.
+    pub picture: u64,
+    pub laid: bool,
+}
+
+impl Default for Isle {
+    fn default() -> Self { Isle { on: true, idle: 0, parts: vec![Part::Clock, Part::Weather, Part::Battery], date: false, click: false, shy: false, skin: 0, shape: 0, music: true, timer: true, levels: true, power: true, size: 1.0, lift: 7.0, shelf: true, ears: true, files: Vec::new() } }
+}
+
+impl Isle {
+    pub fn checked(mut self) -> Isle {
+        let mut seen = Vec::new();
+        self.parts.retain(|p| { let new = crate::isle::PARTS.contains(p) && !seen.contains(p); seen.push(*p); new });
+        self.files.truncate(40);
+        self.size = if self.size.is_finite() { self.size.clamp(0.8, 1.4) } else { 1.0 };
+        self.lift = if self.lift.is_finite() { self.lift.clamp(0.0, 24.0) } else { 7.0 };
+        self
+    }
+
+    /// Whether a part can be seen.
+    pub fn has(&self, part: Part) -> bool { self.on && self.idle == 2 && self.parts.contains(&part) }
+}
+
+/// The words of the song that is playing.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct Words {
+    pub on: bool,
+    /// Who is asked, by its place in the names of [lyrics].
+    pub from: u8,
+    /// The line that is sung now stands in the small island too.
+    pub small: bool,
+}
+
+/// How the Start menu looks.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Menu {
+    pub cols: u8,
+    /// How high it is at most, in dp.
+    pub high: f32,
+    pub names: bool,
+    pub often: bool,
+    pub all: bool,
+    /// In the middle of the screen, or above its button.
+    pub middle: bool,
+}
+
+impl Default for Menu {
+    fn default() -> Self { Menu { cols: 6, high: 744.0, names: true, often: true, all: true, middle: false } }
+}
+
+impl Menu {
+    pub fn checked(mut self) -> Menu {
+        self.cols = self.cols.clamp(4, 9);
+        self.high = if self.high.is_finite() { self.high.clamp(420.0, 1000.0) } else { 744.0 };
+        self
+    }
+}
+
+/// A pinned app in the Start menu, or a folder when there are more.
+#[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
+#[serde(default)]
+pub struct Tile {
+    pub name: String,
+    pub apps: Vec<crate::index::App>,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct State {
+    pub widgets: Vec<Widget>,
+    pub tasks: Vec<Task>,
+    /// Glasses drunk, and on which day.
+    pub water: u16,
+    pub water_day: String,
+    /// When the timer ends, in milliseconds since 1970. 0 when it is off.
+    pub timer_end: i64,
+    /// Milliseconds left while it is paused.
+    pub timer_left: i64,
+    pub timer_whole: i64,
+    pub look: Look,
+    /// From before there was more than one switch. Only read, never written.
+    #[serde(skip_serializing)]
+    liquid: Option<bool>,
+    pub snap: bool,
+    /// What was ticked today, the newest last, and which day that is.
+    pub done: Vec<String>,
+    pub done_day: String,
+    pub menu: Menu,
+    /// The place whose weather the bar shows.
+    pub place: Option<Place>,
+    /// The name of the setup in use, if it was kept.
+    pub setup: String,
+    /// The shortcut for the search: Alt 1, Ctrl 2, Shift 4, Win 8, and the key.
+    pub keys: (u32, u32),
+    pub engine: usize,
+    /// How often each app was opened from the search.
+    pub used: Vec<(String, u32)>,
+    /// Whether the welcome was read.
+    pub welcomed: bool,
+    pub bar: Bar,
+    pub isle: Isle,
+    /// What is pinned on the shelf of the island.
+    pub clips: Vec<Pin>,
+    pub lyrics: Words,
+    /// A film that is shown instead of the wallpaper. Empty without one.
+    pub film: String,
+    /// The film stands still while the computer runs on its battery.
+    pub film_saves: bool,
+    /// The pointer stirs the wallpapers of Afterglow.
+    pub film_stirs: bool,
+    /// Everything live stands still.
+    pub game: bool,
+    /// It does so by itself while a game runs.
+    pub game_auto: bool,
+    /// The apps that always stay in the bar. Nothing until those of Windows were read.
+    pub pins: Option<Vec<crate::index::App>>,
+    /// What is pinned in the Start menu. Nothing until it was opened once.
+    pub tiles: Option<Vec<Tile>>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            widgets: Vec::new(), tasks: Vec::new(), water: 0, water_day: String::new(), timer_end: 0, timer_left: 0, timer_whole: 0,
+            look: Look::default(), liquid: None, snap: true, done: Vec::new(), done_day: String::new(), menu: Menu::default(), place: None, setup: String::new(), keys: (1, 0x20), engine: 0, used: Vec::new(), welcomed: false, bar: Bar::default(), isle: Isle::default(), clips: Vec::new(), lyrics: Words::default(), film: String::new(), film_saves: true, film_stirs: true, game: false, game_auto: true, pins: None, tiles: None,
+        }
+    }
+}
+
+pub const ENGINES: [(&str, &str); 4] = [
+    ("Google", "https://www.google.com/search?q="),
+    ("DuckDuckGo", "https://duckduckgo.com/?q="),
+    ("Bing", "https://www.bing.com/search?q="),
+    ("Brave", "https://search.brave.com/search?q="),
+];
+
+fn bring_along(from: &Path, to: &Path) {
+    if to.join("state.json").exists() || !from.join("state.json").exists() { return }
+    fn all(from: &Path, to: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(to)?;
+        for f in fs::read_dir(from)?.flatten() {
+            let (from, to) = (f.path(), to.join(f.file_name()));
+            // The settings come last, so a copy that was cut short starts over.
+            if f.file_name() == "state.json" { continue }
+            if from.is_dir() { all(&from, &to)? } else { fs::copy(from, to)?; }
+        }
+        Ok(())
+    }
+    let _ = all(from, to);
+    let _ = fs::copy(from.join("state.json"), to.join("state.json"));
+}
+
+static TURN: AtomicU64 = AtomicU64::new(0);
+static LAST: Mutex<u64> = Mutex::new(0);
+
+impl State {
+    /// `SERENITY_HOME` moves everything elsewhere, for trying things out.
+    pub fn folder() -> PathBuf {
+        std::env::var_os("SERENITY_HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Yugen"))
+    }
+
+    /// Where everything was while it was called Serenity.
+    pub fn old() -> PathBuf { PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Serenity") }
+
+    /// Takes everything along from there, once. The old folder stays as it is.
+    pub fn move_in() { if std::env::var_os("SERENITY_HOME").is_none() { bring_along(&Self::old(), &Self::folder()) } }
+
+    pub fn load() -> State {
+        let file = Self::folder().join("state.json");
+        let Ok(text) = fs::read_to_string(&file) else { return State::default().checked() };
+        serde_json::from_str::<State>(&text).unwrap_or_else(|_| {
+            // Never write over something that could not be read.
+            let _ = fs::copy(&file, Self::folder().join("state-unreadable.json"));
+            State::default()
+        }).checked()
+    }
+
+    pub fn checked(mut self) -> State {
+        if self.liquid.take() == Some(false) { self.look.glass = Glass::Frosted }
+        (self.look, self.bar, self.menu, self.isle) = (self.look.checked(), self.bar.checked(), self.menu.checked(), self.isle.checked());
+        self
+    }
+
+    /// Saves it without keeping anyone waiting.
+    pub fn keep(&self) {
+        let (now, turn) = (self.clone(), TURN.fetch_add(1, Relaxed) + 1);
+        crate::aside(move || now.write(turn));
+    }
+
+    pub fn save(&self) { self.write(TURN.fetch_add(1, Relaxed) + 1) }
+
+    fn write(&self, turn: u64) {
+        // A newer one may have been faster.
+        let mut last = LAST.lock().unwrap();
+        if turn < *last { return }
+        *last = turn;
+        let folder = Self::folder();
+        let _ = fs::create_dir_all(&folder);
+        let new = folder.join("state.new");
+        if let Ok(text) = serde_json::to_string_pretty(self) {
+            if fs::write(&new, text).is_ok() { let _ = fs::rename(&new, folder.join("state.json")); }
+        }
+    }
+
+    /// Whether anything shows the wallpaper at all.
+    pub fn glassy(&self) -> bool { !matches!(self.look.glass, Glass::Plain | Glass::Material) || self.widgets.iter().any(|w| matches!(w.glass, 1 | 2)) }
+
+    /// Whether any glass shows the wallpaper itself.
+    pub fn clear(&self) -> bool { self.look.glass == Glass::Liquid || self.widgets.iter().any(|w| w.glass == 1) }
+
+    pub fn widget(&self, id: u32) -> Option<&Widget> { self.widgets.iter().find(|w| w.id == id) }
+    pub fn widget_mut(&mut self, id: u32) -> Option<&mut Widget> { self.widgets.iter_mut().find(|w| w.id == id) }
+    pub fn free_id(&self) -> u32 { self.widgets.iter().map(|w| w.id).max().unwrap_or(0) + 1 }
+
+    pub fn glasses(&self) -> u16 { if self.water_day == day::today() { self.water } else { 0 } }
+
+    pub fn drink(&mut self, by: i32) {
+        self.water = (self.glasses() as i32 + by).clamp(0, 99) as u16;
+        self.water_day = day::today();
+    }
+
+    /// Ticks the next small step, and the task with its last one.
+    pub fn finish(&mut self, name: &str) {
+        let Some(at) = self.tasks.iter().position(|t| t.name == name) else { return };
+        self.did(self.tasks[at].now().to_string());
+        let task = &mut self.tasks[at];
+        if task.steps.len() > 1 {
+            task.steps.remove(0);
+            task.done += 1;
+        } else { self.tasks.remove(at); }
+    }
+
+    fn did(&mut self, what: String) {
+        let today = day::today();
+        if self.done_day != today { (self.done, self.done_day) = (Vec::new(), today) }
+        self.done.push(what);
+    }
+
+    pub fn done_today(&self) -> &[String] { if self.done_day == day::today() { &self.done } else { &[] } }
+
+    /// Ticks a step of a routine, or takes the tick away again. A new day starts with none.
+    pub fn step(&mut self, id: u32, step: &str) {
+        let today = day::today();
+        let Some(w) = self.widget_mut(id) else { return };
+        if w.day != today { (w.ticked, w.day) = (Vec::new(), today) }
+        match w.ticked.iter().position(|t| t == step) { Some(at) => { w.ticked.remove(at); } None => w.ticked.push(step.into()) }
+    }
+
+    /// Makes a task the one thing to do now.
+    pub fn promote(&mut self, name: &str) {
+        if let Some(at) = self.tasks.iter().position(|t| t.name == name) {
+            let task = self.tasks.remove(at);
+            self.tasks.insert(0, task);
+        }
+    }
+
+    /// Milliseconds until the timer ends: 0 when it is off, below 0 once it ran out.
+    pub fn time_left(&self) -> i64 {
+        if self.timer_left > 0 { return self.timer_left }
+        if self.timer_end == 0 { return 0 }
+        match self.timer_end - day::now() { 0 => -1, left => left }
+    }
+
+    pub fn paused(&self) -> bool { self.timer_left > 0 }
+
+    pub fn start_timer(&mut self, minutes: u16) {
+        self.timer_whole = minutes as i64 * 60_000;
+        self.timer_end = day::now() + self.timer_whole;
+        self.timer_left = 0;
+    }
+
+    pub fn pause_timer(&mut self) {
+        if self.paused() {
+            self.timer_end = day::now() + self.timer_left;
+            self.timer_left = 0;
+        } else if self.time_left() > 0 {
+            self.timer_left = self.time_left();
+            self.timer_end = 0;
+        }
+    }
+
+    pub fn stop_timer(&mut self) {
+        self.timer_end = 0;
+        self.timer_left = 0;
+    }
+
+    pub fn opened(&mut self, app: &str) {
+        match self.used.iter_mut().find(|u| u.0 == app) {
+            Some(u) => u.1 += 1,
+            None => self.used.push((app.into(), 1)),
+        }
+    }
+
+    pub fn uses(&self, app: &str) -> u32 { self.used.iter().find(|u| u.0 == app).map_or(0, |u| u.1) }
+}
+
+/// Whether Windows shows 24 hours.
+pub fn whole_day() -> bool {
+    let mut text = [0u16; 4];
+    unsafe { GetLocaleInfoEx(windows::core::PCWSTR::null(), LOCALE_ITIME, Some(&mut text)) };
+    text[0] == b'1' as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn some() -> State {
+        State { tasks: vec![Task { name: "Essay".into(), done: 0, steps: vec!["Intro".into(), "End".into()] }, Task { name: "Bill".into(), ..Default::default() }], ..Default::default() }
+    }
+
+    #[test]
+    fn the_old_folder_is_taken_along_once() {
+        let base = std::env::temp_dir().join(format!("yugen-moves-{}", std::process::id()));
+        let (old, new) = (base.join("old"), base.join("new"));
+        fs::create_dir_all(old.join("setups/Mine")).unwrap();
+        fs::write(old.join("state.json"), "1").unwrap();
+        fs::write(old.join("setups/Mine/setup.json"), "2").unwrap();
+        bring_along(&old, &new);
+        assert_eq!(fs::read_to_string(new.join("setups/Mine/setup.json")).unwrap(), "2");
+        fs::write(new.join("state.json"), "3").unwrap();
+        bring_along(&old, &new);
+        assert_eq!((fs::read_to_string(new.join("state.json")).unwrap(), fs::read_to_string(old.join("state.json")).unwrap()), ("3".into(), "1".into()));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn steps_come_before_the_task() {
+        let mut s = some();
+        assert_eq!(s.tasks[0].now(), "Intro");
+        s.finish("Essay");
+        assert_eq!((s.tasks[0].now(), s.tasks[0].done), ("End", 1));
+        s.finish("Essay");
+        assert_eq!(s.tasks[0].name, "Bill");
+    }
+
+    #[test]
+    fn a_task_can_become_the_one() {
+        let mut s = some();
+        s.promote("Bill");
+        assert_eq!(s.tasks[0].name, "Bill");
+        assert_eq!(s.tasks.len(), 2);
+    }
+
+    #[test]
+    fn the_timer_pauses() {
+        let mut s = some();
+        s.start_timer(10);
+        s.pause_timer();
+        assert!(s.paused() && s.time_left() > 599_000);
+        s.pause_timer();
+        assert!(!s.paused() && s.time_left() > 599_000);
+        s.stop_timer();
+        assert_eq!(s.time_left(), 0);
+    }
+
+    #[test]
+    fn the_bar_lies_at_every_edge() {
+        let r = rect(100.0, 60.0, 40.0, 50.0);
+        assert_eq!(Edge::ALL.map(|e| e.out(r, 120.0)), [r, rect(100.0, 10.0, 40.0, 50.0), rect(10.0, 100.0, 50.0, 40.0), rect(60.0, 100.0, 50.0, 40.0)]);
+        for e in Edge::ALL {
+            let m = e.out(r, 120.0);
+            assert_eq!(e.back(m.middle().0, m.middle().1, 120.0), r.middle());
+            // The same distance from the edge, whichever it is.
+            let (x, y) = e.way();
+            assert_eq!(60.0 - (m.middle().0 - 60.0) * x.abs() * x.signum() - (m.middle().1 - 60.0) * y.abs() * y.signum(), if x != 0.0 || y != 0.0 { 35.0 } else { 0.0 });
+        }
+        let all = rect(0.0, 0.0, 1000.0, 600.0);
+        assert_eq!(Edge::Left.beside(all, rect(8.0, 50.0, 56.4, 500.0)), rect(65.0, 0.0, 935.0, 600.0));
+        assert_eq!(Edge::Right.front(928.0, rect(940.0, 0.0, 40.0, 40.0), 200.0, 300.0, all, 8.0), rect(728.0, 8.0, 200.0, 300.0));
+        assert_eq!(Edge::Bottom.front(528.0, rect(480.0, 540.0, 40.0, 40.0), 200.0, 300.0, all, 8.0), rect(400.0, 228.0, 200.0, 300.0));
+    }
+
+    #[test]
+    fn old_files_still_read() {
+        let s: State = serde_json::from_str(r#"{"widgets":[{"id":3,"kind":"Water"}],"unknown":1}"#).unwrap();
+        assert_eq!((s.widgets[0].goal, s.keys), (8, (1, 0x20)));
+    }
+
+    #[test]
+    fn old_switches_become_parts() {
+        let s = serde_json::from_str::<State>(r#"{"liquid":false,"bar":{"on":true,"bell":false,"task":false,"high":9000}}"#).unwrap().checked();
+        assert_eq!((s.look.glass, s.bar.high, s.bar.on), (Glass::Frosted, 72.0, true));
+        assert_eq!(s.bar.parts[0], [Part::Start]);
+        assert!(!s.bar.has(Part::Bell) && s.bar.has(Part::Net) && s.bar.has(Part::Search));
+        let again = serde_json::from_str::<State>(&serde_json::to_string(&s).unwrap()).unwrap().checked();
+        assert!(again == s);
+    }
+
+    #[test]
+    fn a_part_is_there_once() {
+        let mut b = Bar { parts: [vec![Part::Clock, Part::Clock], vec![Part::Clock], vec![]], ..Default::default() }.checked();
+        assert_eq!(b.parts.iter().map(Vec::len).sum::<usize>(), 1);
+        b.put(Part::Start);
+        assert_eq!(b.parts[0], [Part::Start, Part::Clock]);
+        b.take(Part::Clock);
+        assert!(!b.has(Part::Clock));
+    }
+
+    #[test]
+    fn a_routine_starts_anew_each_day() {
+        let mut s = State { widgets: vec![Widget { id: 1, day: "2020-01-01".into(), ticked: vec!["Tea".into()], ..Default::default() }], ..Default::default() };
+        s.step(1, "Walk");
+        assert_eq!(s.widgets[0].ticked, ["Walk"]);
+        s.step(1, "Walk");
+        assert!(s.widgets[0].ticked.is_empty());
+    }
+}
