@@ -132,12 +132,12 @@ fn focus(ui: &mut Ui, w: &Widget, st: &State, fx: &Fx) {
     let minutes = format!(":{:02}", time.wMinute);
     let weight = match w.face { 1 => (300.0, 300.0), 2 => (800.0, 800.0), _ => (700.0, 300.0) };
     let clock = |size: f32, weight: f32| Style(size, weight, -0.045, 0.86);
-    let measured = ui.p.gpu.measure(&hours, clock(100.0, weight.0), 9999.0, 1).0 + ui.p.gpu.measure(&minutes, clock(100.0, weight.1), 9999.0, 1).0;
-    let size = (above / 0.86).min(wide / measured * 100.0).min(if w.task || w.date { 170.0 } else { 400.0 });
+    let d = more::Digits::new(ui.p.gpu, [&hours, &minutes], |s| [clock(s, weight.0), clock(s, weight.1)], (wide, above), if w.task || w.date { 170.0 } else { 400.0 });
+    let size = d.size;
     let clocked = w.clock && size >= 40.0;
 
     let mut also = Vec::new();
-    let mut spare = above - if clocked { size * 0.86 } else { 0.0 };
+    let mut spare = above - if clocked { d.tall } else { 0.0 };
     if w.also && w.task {
         for t in st.tasks.iter().skip(1) {
             if spare < 38.0 { break }
@@ -145,17 +145,16 @@ fn focus(ui: &mut Ui, w: &Widget, st: &State, fx: &Fx) {
             also.push(t);
         }
     }
-    let used = if clocked { size * 0.86 + 4.0 } else { 0.0 } + if dated { LARGE.high() } else { 0.0 } + if w.task { block } else { 0.0 } + also.len() as f32 * 36.0;
+    let used = if clocked { d.tall + 4.0 } else { 0.0 } + if dated { LARGE.high() } else { 0.0 } + if w.task { block } else { 0.0 } + also.len() as f32 * 36.0;
     // In the middle, or without a task, everything stays together. Otherwise the task keeps to the lower edge.
     let together = w.middle || !w.task;
     let mut y = pad + if together { ((inner - used - if w.task { 18.0 } else { 0.0 }) / 2.0).max(0.0) } else { 0.0 };
     if clocked {
-        let first = ui.p.gpu.measure(&hours, clock(size, weight.0), 9999.0, 1).0;
-        let whole = measured * size / 100.0;
-        let x = if w.middle { pad + (wide - whole) / 2.0 } else { pad - size * 0.03 };
-        ui.p.text(&hours, x, y, first + 40.0, clock(size, weight.0), white(1.0), Side::Left, 1);
-        ui.p.text(&minutes, x + first, y, whole - first + 40.0, clock(size, weight.1), white(1.0), Side::Left, 1);
-        y += size * 0.86 + 4.0;
+        let (mut x, top, mut second) = d.from(w.w / 2.0, y + d.tall / 2.0);
+        if !w.middle { let to = d.left(ui.p.gpu, pad); (x, second) = (to, second - x + to) }
+        ui.p.text(&hours, x, top, second - x + 40.0, clock(size, weight.0), white(1.0), Side::Left, 1);
+        ui.p.text(&minutes, second, top, wide, clock(size, weight.1), white(1.0), Side::Left, 1);
+        y += d.tall + 4.0;
     }
     if dated {
         ui.p.text(&day::date(&time), pad, y, wide, LARGE, SOFT, side, 1);

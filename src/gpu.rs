@@ -165,12 +165,19 @@ pub struct Gpu {
     brush: ID2D1SolidColorBrush,
     letters: IDWriteFactory6,
     fonts: IDWriteFontCollection2,
+    loader: IDWriteInMemoryFontFileLoader,
     formats: RefCell<HashMap<(u32, u32, u64), IDWriteTextFormat3>>,
     /// Words that were laid out already. Whatever moves is drawn many times with the same ones.
     laid: RefCell<HashMap<Laid, IDWriteTextLayout>>,
     /// The font in use and the ones Yugen brings along. Any other is one of Windows.
     font: RefCell<String>,
     pub own: Vec<String>,
+    /// Fonts that somebody added, each with its file.
+    pub added: Vec<(String, std::path::PathBuf)>,
+    known: RefCell<HashMap<String, bool>>,
+    /// What the letters of a text cover, and where the middle of a font's letters is.
+    covers: RefCell<HashMap<Laid, Rect>>,
+    middles: RefCell<HashMap<(u64, u32), f32>>,
     icons: RefCell<HashMap<usize, ID2D1PathGeometry1>>,
     scratch: RefCell<Option<Scratch>>,
     pub desktop: IDCompositionDesktopDevice,
@@ -243,13 +250,7 @@ impl Gpu {
             let letters: IDWriteFactory6 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let loader = letters.CreateInMemoryFontFileLoader()?;
             letters.RegisterFontFileLoader(&loader)?;
-            let set = letters.cast::<IDWriteFactory5>()?.CreateFontSetBuilder()?;
-            for font in FONTS {
-                // Naming an owner keeps Windows from making its own copy of the whole font.
-                let file = loader.CreateInMemoryFontFileReference(&letters, font.as_ptr() as *const c_void, font.len() as u32, &loader)?;
-                set.AddFontFile(&file)?;
-            }
-            let fonts = letters.CreateFontCollectionFromFontSet(&set.CreateFontSet()?, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC)?;
+            let (fonts, added) = gather(&letters, &loader, crate::letters::files())?;
 
             Ok(Gpu {
                 desktop: DCompositionCreateDevice2(&dxgi)?,
@@ -262,10 +263,14 @@ impl Gpu {
                 formats: Default::default(),
                 laid: Default::default(),
                 own: families(&fonts),
+                added,
+                known: Default::default(),
+                covers: Default::default(),
+                middles: Default::default(),
                 font: RefCell::new(FONT.into()),
                 icons: Default::default(),
                 scratch: Default::default(),
-                device, context, shapes, dc, brush, letters, fonts, screen,
+                device, context, shapes, dc, brush, letters, fonts, loader, screen,
             })
         }
     }
@@ -295,6 +300,7 @@ impl Gpu {
     pub fn rest(&self) {
         *self.scratch.borrow_mut() = None;
         self.laid.borrow_mut().clear();
+        self.covers.borrow_mut().clear();
         unsafe {
             self.dc.SetTarget(None);
             if let Ok(d) = self.dc.GetDevice() { d.ClearResources(0) }
@@ -485,7 +491,31 @@ impl Gpu {
     }
 
     /// Everything is written in this font from now on. Gives back the one before.
-    pub fn write_in(&self, font: &str) -> String { self.font.replace(if font.is_empty() { FONT.into() } else { font.into() }) }
+    pub fn write_in(&self, font: &str) -> String { self.font.replace(if font.is_empty() || !self.knows(font) { FONT.into() } else { font.into() }) }
+
+    /// Whether a font is there. One may have been removed, or come with the setup of another computer.
+    pub fn knows(&self, font: &str) -> bool {
+        if self.own.iter().any(|o| o == font) { return true }
+        *self.known.borrow_mut().entry(font.into()).or_insert_with(|| unsafe {
+            let (mut at, mut there) = (0, BOOL(0));
+            let all = self.letters.GetSystemFontCollection(false, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC).and_then(|a| a.cast::<IDWriteFontCollection>());
+            all.and_then(|a| a.FindFamilyName(pcw(&wide(font)), &mut at, &mut there)).is_ok() && there.as_bool()
+        })
+    }
+
+    /// Reads the fonts again after one was added or removed.
+    pub fn gather(&mut self) {
+        let Ok((fonts, added)) = gather(&self.letters, &self.loader, crate::letters::files()) else { return };
+        (self.own, self.fonts, self.added) = (families(&fonts), fonts, added);
+        self.formats.borrow_mut().clear();
+        self.laid.borrow_mut().clear();
+        self.known.borrow_mut().clear();
+        self.covers.borrow_mut().clear();
+        self.middles.borrow_mut().clear();
+    }
+
+    /// Whether everything is written in the font that Yugen was made with.
+    pub fn plain(&self) -> bool { *self.font.borrow() == FONT }
 
     /// All fonts that Windows has, by name.
     pub fn installed(&self) -> Vec<String> {
@@ -513,7 +543,7 @@ impl Gpu {
             let format = self.format(style)?;
             let layout = self.letters.CreateTextLayout(&units, &format, wide.max(1.0), style.high() * lines as f32 + 1.0)?;
             layout.SetWordWrapping(if lines == 1 { DWRITE_WORD_WRAPPING_NO_WRAP } else { DWRITE_WORD_WRAPPING_WRAP })?;
-            layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, style.high(), style.high() * 0.5 + style.0 * 0.36)?;
+            layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, style.high(), style.high() * 0.5 + style.0 * self.middle(style.1))?;
             let sign = self.letters.CreateEllipsisTrimmingSign(&format)?;
             layout.SetTrimming(&DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 }, &sign)?;
             if style.2 != 0.0 {
@@ -521,6 +551,46 @@ impl Gpu {
             }
             Ok(layout)
         }
+    }
+
+    /// How far above the line the middle of capitals and numbers is, in em. In some fonts they are much smaller or lie lower.
+    fn middle(&self, weight: f32) -> f32 {
+        const USUAL: f32 = 0.36;
+        if self.plain() { return USUAL }
+        let key = (self.font.borrow().bytes().fold(5381u64, |h, b| h.wrapping_mul(33) ^ b as u64), weight as u32);
+        if let Some(found) = self.middles.borrow().get(&key) { return *found }
+        let found = (|| -> Result<f32> {
+            unsafe {
+                let layout = self.letters.CreateTextLayout(&"H0".encode_utf16().collect::<Vec<_>>(), &self.format(Style(100.0, weight, 0.0, 2.0))?, 999.0, 200.0)?;
+                layout.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 200.0, 100.0)?;
+                let o = layout.GetOverhangMetrics()?;
+                Ok((100.0 - (200.0 + o.bottom - o.top) / 2.0) / 100.0)
+            }
+        })().ok().filter(|m| (0.1..0.7).contains(m)).unwrap_or(USUAL);
+        self.middles.borrow_mut().insert(key, found);
+        found
+    }
+
+    /// What the letters of a text really cover, from the corner where it begins. In fonts that look like handwriting they reach
+    /// out of the room they ask for. In the usual font it is just that room.
+    pub fn cover(&self, text: &str, style: Style, wide: f32, lines: u32) -> Rect {
+        let room = self.measure(text, style, wide, lines);
+        let room = rect(0.0, 0.0, room.0, room.1);
+        if self.plain() || text.trim().is_empty() { return room }
+        let font = self.font.borrow().bytes().fold(5381u64, |h, b| h.wrapping_mul(33) ^ b as u64);
+        let key = (text.to_string(), font, [style.0, style.1, style.2, style.3, wide].map(f32::to_bits), lines);
+        if let Some(found) = self.covers.borrow().get(&key) { return *found }
+        let found = self.layout(text, style, wide, lines).and_then(|l| unsafe {
+            let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let (o, w, h) = (l.GetOverhangMetrics()?, l.GetMaxWidth(), l.GetMaxHeight());
+            Ok(rect(-o.left, -o.top, w + o.right + o.left, h + o.bottom + o.top))
+        });
+        // Letters that nobody can see cover nothing.
+        let found = found.ok().filter(|r| r.w > 0.0 && r.h > 0.0 && r.w < 3e4).unwrap_or(room);
+        let mut covers = self.covers.borrow_mut();
+        if covers.len() >= 200 { covers.clear() }
+        covers.insert(key, found);
+        found
     }
 
     /// How much room a text takes.
@@ -634,6 +704,31 @@ impl IDWriteTextRenderer_Impl for Outline_Impl {
     fn DrawUnderline(&self, _: *const c_void, _: f32, _: f32, _: *const DWRITE_UNDERLINE, _: Option<&windows::core::IUnknown>) -> Result<()> { Ok(()) }
     fn DrawStrikethrough(&self, _: *const c_void, _: f32, _: f32, _: *const DWRITE_STRIKETHROUGH, _: Option<&windows::core::IUnknown>) -> Result<()> { Ok(()) }
     fn DrawInlineObject(&self, _: *const c_void, _: f32, _: f32, _: Option<&IDWriteInlineObject>, _: BOOL, _: BOOL, _: Option<&windows::core::IUnknown>) -> Result<()> { Ok(()) }
+}
+
+/// The fonts that come with Yugen, and the ones from files that can be read.
+fn gather(letters: &IDWriteFactory6, loader: &IDWriteInMemoryFontFileLoader, files: Vec<std::path::PathBuf>) -> Result<(IDWriteFontCollection2, Vec<(String, std::path::PathBuf)>)> {
+    unsafe {
+        let new = || letters.cast::<IDWriteFactory5>()?.CreateFontSetBuilder();
+        let whole = |set: &IDWriteFontSetBuilder1| letters.CreateFontCollectionFromFontSet(&set.CreateFontSet()?, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC);
+        let (set, mut added) = (new()?, Vec::new());
+        for font in FONTS {
+            // Naming an owner keeps Windows from making its own copy of the whole font.
+            set.AddFontFile(&loader.CreateInMemoryFontFileReference(letters, font.as_ptr() as *const c_void, font.len() as u32, loader)?)?;
+        }
+        for path in files {
+            let read = || -> Result<Vec<String>> {
+                let file = letters.CreateFontFileReference(pcw(&wide(&path.to_string_lossy())), None)?;
+                let alone = new()?;
+                alone.AddFontFile(&file)?;
+                let names = families(&whole(&alone)?);
+                if !names.is_empty() { set.AddFontFile(&file)? }
+                Ok(names)
+            };
+            added.extend(read().unwrap_or_default().into_iter().map(|n| (n, path.clone())));
+        }
+        Ok((whole(&set)?, added))
+    }
 }
 
 fn families(all: &IDWriteFontCollection2) -> Vec<String> {
@@ -795,6 +890,12 @@ impl Painter<'_> {
         draw(self);
         (self.x, self.y) = before;
         self.place();
+    }
+
+    /// The same, and everything is [by] times as large.
+    pub fn shrunk(&mut self, x: f32, y: f32, by: f32, draw: impl FnOnce(&mut Self)) {
+        let before = self.zoom;
+        self.shifted(x, y, |p| { p.zoom *= by; p.place(); draw(p); p.zoom = before });
     }
 
     /// The same for all that follows, until [back] gets what this gives.
@@ -1096,10 +1197,13 @@ impl Painter<'_> {
         // The line through it would stay with words that are kept.
         let Ok(layout) = (if struck { self.gpu.lay(text, style, w, lines) } else { self.gpu.layout(text, style, w, lines) }) else { return (0.0, 0.0) };
         let mut m = DWRITE_TEXT_METRICS::default();
+        let cover = (matches!(side, Side::Middle) && !self.gpu.plain()).then(|| self.gpu.cover(text, style, w, lines));
         unsafe {
             let _ = layout.SetTextAlignment(match side { Side::Left => DWRITE_TEXT_ALIGNMENT_LEADING, Side::Middle => DWRITE_TEXT_ALIGNMENT_CENTER, Side::Right => DWRITE_TEXT_ALIGNMENT_TRAILING });
             if struck { let _ = layout.SetStrikethrough(BOOL(1), DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX }); }
             let _ = layout.GetMetrics(&mut m);
+            // What is seen should be in the middle, not the room it asks for.
+            let x = x + cover.map_or(0.0, |r| m.widthIncludingTrailingWhitespace / 2.0 - r.middle().0);
             if !self.mute { self.gpu.dc.DrawTextLayout(D2D_POINT_2F { x, y }, &layout, self.color(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
         }
         (m.widthIncludingTrailingWhitespace.min(w), style.high() * m.lineCount.min(lines).max(1) as f32)

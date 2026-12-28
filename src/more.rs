@@ -13,14 +13,40 @@ use std::f32::consts::TAU;
 
 pub const CLOCKS: [&str; 8] = ["Classic", "Stacked", "Light", "Heavy", "Outline", "In words", "Hands", "Day left"];
 
+/// The time in one line, as large as it fits. What the letters cover counts, because in some fonts they reach out of their room.
+pub struct Digits { pub size: f32, at: (f32, f32), edge: f32, second: f32, pub tall: f32 }
+
+impl Digits {
+    /// [style] says how each part is written at a size.
+    pub fn new(gpu: &Gpu, parts: [&str; 2], style: impl Fn(f32) -> [Style; 2], (wide, high): (f32, f32), most: f32) -> Digits {
+        let at = style(100.0);
+        let second = gpu.measure(parts[0], at[0], 9999.0, 1).0;
+        let (a, b) = (gpu.cover(parts[0], at[0], 9999.0, 1), gpu.cover(parts[1], at[1], 9999.0, 1));
+        let (left, right) = (a.x.min(second + b.x), a.right().max(second + b.right()));
+        let (top, low) = (a.y.min(b.y), a.bottom().max(b.bottom()));
+        let tall = (low - top).max(at[0].high());
+        let size = (high / tall * 100.0).min(wide / (right - left) * 100.0).min(most);
+        Digits { size, at: ((left + right) / 2.0, (top + low) / 2.0), edge: left, second, tall: tall * size / 100.0 }
+    }
+
+    /// Where the first part begins so that it is seen from a place on.
+    pub fn left(&self, gpu: &Gpu, x: f32) -> f32 { x - self.size * if gpu.plain() { 0.03 } else { self.edge / 100.0 } }
+
+    /// Where the first part begins, and the second, when the middle of what is seen has its place.
+    pub fn from(&self, x: f32, y: f32) -> (f32, f32, f32) {
+        let by = self.size / 100.0;
+        (x - self.at.0 * by, y - self.at.1 * by, x - self.at.0 * by + self.second * by)
+    }
+}
+
 /// The largest size at which a text fits.
 fn fit(p: &Painter, text: &str, style: Style, w: f32, h: f32, lines: u32) -> Style {
     let mut s = style;
     while s.0 > 13.0 {
-        let words = text.split(' ').map(|t| p.gpu.measure(t, s, 9999.0, 1).0).fold(0.0, f32::max);
+        let words = text.split(' ').map(|t| p.gpu.cover(t, s, 9999.0, 1).w).fold(0.0, f32::max);
         // Asked for one line more than allowed, it says whether it needs that.
         let (_, high) = p.gpu.measure(text, s, w, lines + 1);
-        if words <= w && high <= (h + 1.0).min(s.high() * lines as f32 + 1.0) && (lines > 1 || p.gpu.measure(text, s, 9999.0, 1).0 <= w) { break }
+        if words <= w && high <= (h + 1.0).min(s.high() * lines as f32 + 1.0) && (lines > 1 || p.gpu.cover(text, s, 9999.0, 1).w <= w) { break }
         s.0 *= 0.95;
     }
     s
@@ -134,10 +160,13 @@ pub fn clock(ui: &mut Ui, w: &Widget) {
         }
         1 => {
             let size = (room / 2.0 / 0.8).min(wide / ui.p.gpu.measure("00", Style(100.0, 800.0, -0.04, 0.8), 999.0, 1).0 * 100.0);
-            let style = Style(size, 800.0, -0.04, 0.8);
+            let hours = if hours.len() == 1 { format!("0{hours}") } else { hours };
+            let covers = [&hours, &minutes].map(|t| ui.p.gpu.cover(t, Style(100.0, 800.0, -0.04, 0.8), 999.0, 1));
+            let line = if ui.p.gpu.plain() { 0.8 } else { covers[0].h.max(covers[1].h).max(74.0) / 100.0 + 0.06 };
+            let size = if ui.p.gpu.plain() { size } else { (room / 2.0 / line).min(wide / covers[0].w.max(covers[1].w) * 100.0) };
+            let style = Style(size, 800.0, -0.04, line);
             let tall = 2.0 * style.high();
             let y = pad + (room - tall) / 2.0;
-            let hours = if hours.len() == 1 { format!("0{hours}") } else { hours };
             ui.p.text(&hours, pad, y, wide + 20.0, style, white(1.0), side, 1);
             ui.p.text(&minutes, pad, y + style.high(), wide + 20.0, style, bright(ui.accent), side, 1);
             write(ui.p, y + tall + 4.0);
@@ -146,17 +175,15 @@ pub fn clock(ui: &mut Ui, w: &Widget) {
             let minutes = format!(":{minutes}{}", if w.seconds { format!(":{:02}", time.wSecond) } else { String::new() });
             let (a, b) = match face { 2 => (300.0, 300.0), 3 => (900.0, 900.0), 4 => (800.0, 800.0), _ => (700.0, 300.0) };
             let style = |size: f32, weight: f32| Style(size, weight, -0.045, 0.86);
-            let wa = ui.p.gpu.measure(&hours, style(100.0, a), 9999.0, 1).0;
-            let wb = ui.p.gpu.measure(&minutes, style(100.0, b), 9999.0, 1).0;
-            let size = (room / 0.86).min(wide / (wa + wb) * 100.0);
-            let long = (wa + wb) * size / 100.0;
-            let x = if w.middle { pad + (wide - long) / 2.0 } else { pad - size * 0.03 };
-            let y = pad + (room - size * 0.86) / 2.0;
+            let d = Digits::new(ui.p.gpu, [&hours, &minutes], |s| [style(s, a), style(s, b)], (wide, room), f32::MAX);
+            let size = d.size;
+            let (mut x, y, mut second) = d.from(w.w / 2.0, pad + room / 2.0);
+            if !w.middle { let to = d.left(ui.p.gpu, pad); (x, second) = (to, second - x + to) }
             if face == 4 { ui.p.outline(&(hours + &minutes), x, y, style(size, a), white(1.0), (size / 42.0).clamp(1.2, 3.5)) } else {
                 ui.p.text(&hours, x, y, wide + 60.0, style(size, a), white(1.0), Side::Left, 1);
-                ui.p.text(&minutes, x + wa * size / 100.0, y, wide + 60.0, style(size, b), white(1.0), Side::Left, 1);
+                ui.p.text(&minutes, second, y, wide + 60.0, style(size, b), white(1.0), Side::Left, 1);
             }
-            write(ui.p, y + size * 0.86 + 4.0);
+            write(ui.p, pad + (room + d.tall) / 2.0 + 4.0);
         }
     }
 }

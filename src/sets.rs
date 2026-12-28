@@ -1,7 +1,7 @@
 //! Setups: the widgets, the look, the bar and the wallpaper together, kept under a name, and shared as a file.
 //! Also Yugen's own wallpapers, and the windows of Windows for choosing a file.
 
-use crate::desk::Spot;
+use crate::lay::{Plan, Spot};
 use crate::faces::{self, Fx};
 use crate::geo::{rect, Rect};
 use crate::gpu::*;
@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::{Common::COMDLG_FILTERSPEC, *};
 
 /// What a chosen file is for.
 #[derive(Clone, Debug)]
-pub enum For { Photo(u32), Wall, Film, Import, Export(String) }
+pub enum For { Font, Photo(u32), Wall, Film, Import, Export(String) }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
 #[serde(default)]
@@ -60,6 +60,16 @@ pub const BEFORE: &str = "Before";
 /// The name of the wallpaper that was there before one of Yugen's.
 pub const YOURS: &str = "Yours";
 const MARK: &[u8] = b"SERENITY1";
+
+/// Where the widgets of the ready setups lie. The last ones are the first to go where there is little room.
+pub const PLANS: [(&str, &[Plan]); 6] = [
+    ("Calm evening", &[(Kind::Focus, Spot::Start(0), Spot::Start(0), 6, 4), (Kind::Weather, Spot::End(0), Spot::Start(0), 4, 2), (Kind::Todo, Spot::End(0), Spot::Start(2), 4, 3), (Kind::Timer, Spot::End(0), Spot::Start(5), 4, 2), (Kind::Water, Spot::End(2), Spot::Start(7), 2, 2), (Kind::Countdown, Spot::End(0), Spot::Start(7), 2, 2)]),
+    ("Only the time", &[(Kind::Clock, Spot::Mid(0), Spot::Mid(-1), 9, 4), (Kind::Search, Spot::Mid(0), Spot::Mid(3), 5, 1)]),
+    ("Sunrise", &[(Kind::Clock, Spot::Start(0), Spot::Start(0), 4, 4), (Kind::Weather, Spot::Start(0), Spot::Start(4), 4, 4), (Kind::Music, Spot::End(0), Spot::Start(0), 5, 2), (Kind::Routine, Spot::End(0), Spot::Start(2), 5, 4), (Kind::System, Spot::End(0), Spot::Start(6), 5, 2)]),
+    ("Soft morning", &[(Kind::Clock, Spot::Start(0), Spot::Start(0), 6, 3), (Kind::Calendar, Spot::End(0), Spot::Start(0), 4, 4), (Kind::Note, Spot::Start(0), Spot::Start(3), 3, 3), (Kind::Todo, Spot::Start(3), Spot::Start(3), 3, 3), (Kind::Weather, Spot::End(0), Spot::Start(4), 4, 3)]),
+    ("Deep water", &[(Kind::Clock, Spot::Mid(0), Spot::Start(1), 4, 4), (Kind::Water, Spot::Start(0), Spot::Start(0), 3, 3), (Kind::Routine, Spot::Start(0), Spot::Start(3), 3, 4), (Kind::Photo, Spot::End(0), Spot::Start(0), 4, 3), (Kind::Done, Spot::End(0), Spot::Start(3), 4, 4)]),
+    ("Night shift", &[(Kind::Clock, Spot::Start(0), Spot::Start(0), 6, 2), (Kind::System, Spot::Start(0), Spot::Start(2), 6, 2), (Kind::Todo, Spot::Start(0), Spot::Start(4), 3, 4), (Kind::Note, Spot::Start(3), Spot::Start(4), 3, 4), (Kind::Calendar, Spot::End(0), Spot::Start(0), 4, 4), (Kind::Clock, Spot::End(0), Spot::Start(4), 4, 3)]),
+];
 
 fn folder() -> PathBuf { State::folder().join("setups") }
 
@@ -105,6 +115,7 @@ impl Setup {
             w.id = i as u32 + 1;
             for (n, most) in [(&mut w.x, 8000.0), (&mut w.y, 8000.0), (&mut w.w, 4000.0), (&mut w.h, 4000.0)] { *n = if n.is_finite() { n.clamp(0.0, most) } else { 100.0 } }
             (w.w, w.h) = (w.w.max(60.0), w.h.max(60.0));
+            if !(w.room[..2].iter().all(|n| (200.0..20000.0).contains(n)) && (0.2..=1.0).contains(&w.room[2])) { w.room = [0.0; 3] }
             (w.words, w.minutes, w.goal, w.strong, w.dark) = (w.words.clamp(70, 160), w.minutes.clamp(1, 180), w.goal.clamp(1, 20), w.strong.min(90), w.dark.min(80));
             w.round = w.round.map(|r| r.min(100));
         }
@@ -172,7 +183,7 @@ pub fn choose(what: For) {
         let _ = (|| -> Result<()> {
             let saves = matches!(what, For::Export(_));
             let ask: IFileDialog = CoCreateInstance(if saves { &FileSaveDialog } else { &FileOpenDialog }, None, CLSCTX_ALL)?;
-            let (name, ends) = if matches!(what, For::Film) { (w!("Videos"), w!("*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm")) } else if matches!(what, For::Photo(_) | For::Wall) { (w!("Pictures"), w!("*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic")) } else { (w!("Yugen setups"), w!("*.yugen;*.serenity")) };
+            let (name, ends) = if matches!(what, For::Font) { (w!("Fonts"), w!("*.ttf;*.otf;*.ttc")) } else if matches!(what, For::Film) { (w!("Videos"), w!("*.mp4;*.m4v;*.mov;*.wmv;*.avi;*.mkv;*.webm")) } else if matches!(what, For::Photo(_) | For::Wall) { (w!("Pictures"), w!("*.jpg;*.jpeg;*.png;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.heic")) } else { (w!("Yugen setups"), w!("*.yugen;*.serenity")) };
             ask.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: name, pszSpec: ends }])?;
             if let For::Export(name) = &what { ask.SetDefaultExtension(w!("yugen"))?; ask.SetFileName(pcw(&wide(&safe(name)[2..])))? }
             ask.SetOptions(ask.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)?;
@@ -194,6 +205,7 @@ impl App {
         match what {
             For::Photo(id) => if let Some(w) = self.st.widget_mut(id) { w.picture = file },
             For::Wall => self.set_wall(file),
+            For::Font => self.add_font(file),
             For::Film => { self.moving.said.clear(); self.st.film = file; self.panel.stale = true }
             For::Export(name) => {
                 let Some(s) = self.sets.list.iter().find(|s| s.name == name) else { return };
@@ -349,8 +361,7 @@ impl App {
     /// The setups that come with Yugen, laid out for this screen.
     fn ready(&self) -> Vec<Setup> {
         use Kind::*;
-        use Spot::{End, Mid, Start};
-        let make = |name: &str, own: &'static str, look: Look, bar: Bar, places: &[(Kind, Spot, Spot, i32, i32)], f: fn(&mut Widget)| {
+        let make = |name: &str, own: &'static str, look: Look, bar: Bar, places: &[Plan], f: fn(&mut Widget)| {
             let mut widgets = self.arrange(places);
             for w in &mut widgets { f(w) }
             Setup { name: name.into(), look, bar: bar.checked(), menu: Menu::default(), isle: None, widgets, wall: None, own: Some(own) }
@@ -359,17 +370,17 @@ impl App {
         let look = Look { accent: None, ..Look::default() };
         let bar = Bar::default();
         vec![
-            make("Calm evening", "Ribbon", Look::default(), bar.clone(), &[(Focus, Start(0), Start(0), 6, 4), (Weather, End(0), Start(0), 4, 2), (Todo, End(0), Start(2), 4, 3), (Timer, End(0), Start(5), 4, 2), (Water, End(2), Start(7), 2, 2), (Countdown, End(0), Start(7), 2, 2)], |_| {}),
+            make("Calm evening", "Ribbon", Look::default(), bar.clone(), PLANS[0].1, |_| {}),
             make("Only the time", "Silk", Look { bend: 0.7, font: "Outfit".into(), icons: crate::store::Icons::Accent, ..look.clone() }, Bar { high: 48.0, long: 0.3, icon: 22.0, ..bar.clone() },
-                &[(Clock, Mid(0), Mid(-1), 9, 4), (Search, Mid(0), Mid(3), 5, 1)], |w| { if w.kind == Clock { (w.face, w.glass, w.middle) = (4, 3, true) } }),
+                PLANS[1].1, |w| { if w.kind == Clock { (w.face, w.glass, w.middle) = (4, 3, true) } }),
             make("Sunrise", "Petal", Look { shine: 0.7, stain: 0.15, ..look.clone() }, bar.clone(),
-                &[(Clock, Start(0), Start(0), 4, 4), (Weather, Start(0), Start(4), 4, 4), (Music, End(0), Start(0), 5, 2), (Routine, End(0), Start(2), 5, 4), (System, End(0), Start(6), 5, 2)], |w| { if w.kind == Clock { (w.face, w.seconds) = (6, false) } }),
+                PLANS[2].1, |w| { if w.kind == Clock { (w.face, w.seconds) = (6, false) } }),
             make("Soft morning", "Verde", Look { glass: Glass::Frosted, real: true, blur: 0.3, vivid: 0.85, round: 0.75, font: "Quicksand".into(), ..look.clone() }, Bar { high: 60.0, lift: 12.0, ..bar.clone() },
-                &[(Clock, Start(0), Start(0), 6, 3), (Calendar, End(0), Start(0), 4, 4), (Note, Start(0), Start(3), 3, 3), (Todo, Start(3), Start(3), 3, 3), (Weather, End(0), Start(4), 4, 3)], |w| { if w.kind == Clock { (w.face, w.middle) = (5, false) } }),
+                PLANS[3].1, |w| { if w.kind == Clock { (w.face, w.middle) = (5, false) } }),
             make("Deep water", "Drift", Look { haze: 0.25, rainbow: 0.8, font: "Lexend".into(), ..look.clone() }, Bar { grows: false, ..bar.clone() },
-                &[(Clock, Mid(0), Start(1), 4, 4), (Water, Start(0), Start(0), 3, 3), (Routine, Start(0), Start(3), 3, 4), (Photo, End(0), Start(0), 4, 3), (Done, End(0), Start(3), 4, 4)], |w| { if w.kind == Clock { (w.face, w.middle, w.glass) = (1, true, 3) } }),
+                PLANS[4].1, |w| { if w.kind == Clock { (w.face, w.middle, w.glass) = (1, true, 3) } }),
             make("Night shift", "Strand", Look { glass: Glass::Frosted, dark: 0.35, round: 0.3, vivid: 0.6, font: "Inter".into(), ..look }, Bar { lift: 0.0, long: 1.0, high: 48.0, seconds: true, parts: [vec![Part::Start, Part::Search, Part::Apps], vec![], vec![Part::Chip, Part::Music, Part::Net, Part::Sound, Part::Battery, Part::Clock]], ..bar },
-                &[(Clock, Start(0), Start(0), 6, 2), (System, Start(0), Start(2), 6, 2), (Todo, Start(0), Start(4), 3, 4), (Note, Start(3), Start(4), 3, 4), (Calendar, End(0), Start(0), 4, 4), (Clock, End(0), Start(4), 4, 3)], |w| { if w.kind == Clock { w.face = if w.w < 480.0 { 7 } else { 3 } } }),
+                PLANS[5].1, |w| { if w.kind == Clock { w.face = if w.w < 480.0 { 7 } else { 3 } } }),
         ]
     }
 
@@ -401,24 +412,25 @@ impl App {
 
     /// Draws a setup as it would look on this screen.
     pub fn preview(&mut self, at: usize, made: Option<(wall::Raw, Picture)>) {
-        let (Some(s), Some((raw, plain))) = (self.sets.list.get(at).cloned(), made) else { return };
+        let (Some(s), Some((raw, plain))) = (self.sets.list.get(at).cloned().map(Setup::checked_ids), made) else { return };
         let small = self.small();
         let Ok(scene) = wall::Scene::new(&self.gpu, &raw, s.look.clone()) else { return };
         let Ok(plain) = self.gpu.bitmap(plain.0, plain.1, &plain.2) else { return };
         let font = self.gpu.write_in(&s.look.font);
-        let App { gpu, st, desk, bar, weather, song, pulse, status, .. } = self;
+        let App { gpu, st, desk, bar, weather, song, pulse, status, screens, .. } = self;
         let (w, h, k) = (small.area.right, small.area.bottom, small.scale);
+        let (less, places) = crate::desk::on_screen(&s.widgets, &small, screens, st.snap);
         let picture = gpu.still(w as u32, h as u32, k, &scene, |p| {
             let all: Rect = rect(0.0, 0.0, w as f32 / k, h as f32 / k);
             p.photo(&plain, all, 0.0);
             for w in &s.widgets {
-                let r = crate::desk::on_screen(w, &small).times(1.0 / k);
-                let shape = Widget { w: r.w, h: r.h, ..w.clone() };
+                let Some(&(_, r)) = places.iter().find(|p| p.0 == w.id) else { continue };
+                let shape = Widget { w: r.w / k / less, h: r.h / k / less, ..w.clone() };
                 let fx = Fx {
                     level: 0.6, poured: None, rise: 1.0, ticked: &[], weather: w.place.as_ref().and_then(|p| weather.iter().find(|f| f.place == *p)).or(weather.first()),
                     round: 0.0, month: 0, photo: desk.photo_of(&w.picture), song: song.as_ref(), cover: desk.cover.as_ref(), pulse: *pulse, battery: status.battery, icons: &desk.icons, bare: false,
                 };
-                p.shifted(r.x, r.y, |p| { faces::whole(p, &shape, st, fx, None, None); });
+                p.shrunk(r.x / k, r.y / k, less, |p| { faces::whole(p, &shape, st, fx, None, None); });
             }
             // The bar in short: where it lies, how large it is and what stands at its ends.
             let b = &s.bar;

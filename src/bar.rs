@@ -378,7 +378,7 @@ impl App {
 
     /// Everything of Windows as it was.
     pub fn end_bar(&mut self) {
-        tasks::show_hidden(None);
+        crate::hidden::show(None);
         for b in self.bars_mut() { tasks::release(b.window.0 as isize); b.room.0 = 0 }
         self.panel.leave_bar();
         hotkeys::listen(false);
@@ -568,7 +568,7 @@ impl App {
             Part::Search => { self.find.source = source; self.toggle_find() }
             Part::Task => { let one = if self.st.tasks.is_empty() { None } else { Some(0) }; self.panel.source = source; self.open(Page::Task(one)) }
             Part::Hidden => if self.bar.shut != Some(Page::Hidden) {
-                let wide = tasks::hidden_size().map_or(190.0 * s, |z| z.0 as f32 + 20.0 * s);
+                let wide = crate::hidden::size().map_or(190.0 * s, |z| z.0 as f32 + 20.0 * s);
                 self.panel.source = source;
                 self.open_beside(Page::Hidden, zone, wide / 2.0);
             },

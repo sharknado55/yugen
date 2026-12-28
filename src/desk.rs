@@ -2,6 +2,7 @@
 
 use crate::faces::{self, grips, radius, Fx};
 use crate::geo::{rect, Rect};
+use crate::lay::*;
 use crate::gpu::*;
 use crate::motion::*;
 use crate::panel::Page;
@@ -18,50 +19,10 @@ use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDComposi
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// A cell of the grid and the space between two, in dp.
-const CELL: f32 = 72.0;
-const GAP: f32 = 24.0;
-const PITCH: f32 = CELL + GAP;
 /// How long a widget is held before editing starts, in milliseconds.
 const HOLD: u64 = 440;
 /// How far the pointer may move and still click.
 const STILL: f32 = 6.0;
-
-fn span(cells: i32) -> f32 { cells as f32 * PITCH - GAP }
-
-/// Where the cells of a screen lie, in dp from the top left of its free area.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Grid { cols: i32, rows: i32, left: f32, top: f32 }
-
-impl Grid {
-    fn of(s: &Screen) -> Grid {
-        let (w, h) = ((s.work.right - s.work.left) as f32 / s.scale, (s.work.bottom - s.work.top) as f32 / s.scale);
-        let (cols, rows) = ((((w - GAP) / PITCH) as i32).max(1), (((h - GAP) / PITCH) as i32).max(1));
-        Grid { cols, rows, left: (w - span(cols)) / 2.0, top: (h - span(rows)) / 2.0 }
-    }
-
-    fn cell(&self, col: i32, row: i32, w: i32, h: i32) -> Rect { rect(self.left + col as f32 * PITCH, self.top + row as f32 * PITCH, span(w), span(h)) }
-
-    /// Columns and rows that come nearest to a size.
-    fn size(&self, w: f32, h: f32) -> (i32, i32) { ((((w + GAP) / PITCH).round() as i32).clamp(1, self.cols), (((h + GAP) / PITCH).round() as i32).clamp(1, self.rows)) }
-
-    /// The free place nearest to [near], or the nearest of all when nothing is free. A widget can always lie in the exact
-    /// middle, also where that is between two cells, and is drawn to it a little.
-    fn free(&self, near: Rect, taken: &[Rect]) -> Rect {
-        let (w, h) = self.size(near.w, near.h);
-        let middle = self.cell(0, 0, self.cols, self.rows).middle();
-        let near_to = |to: f32, now: f32, mid: bool| (to - now).powi(2) * if mid { 0.45 } else { 1.0 };
-        let far = |r: &Rect| { let (x, y) = r.middle(); near_to(r.x, near.x, (x - middle.0).abs() < 0.5) + near_to(r.y, near.y, (y - middle.1).abs() < 0.5) };
-        let places = |many: i32, size: i32| { let last = many - size; (0..=last).map(|n| n as f32).chain((last % 2 == 1).then_some(last as f32 / 2.0)) };
-        let all: Vec<Rect> = places(self.rows, h).flat_map(|row| places(self.cols, w).map(move |col| (col, row))).map(|(col, row)| self.cell(0, 0, w, h).moved(col * PITCH, row * PITCH)).collect();
-        let open = all.iter().filter(|r| !taken.iter().any(|t| t.meets(r))).min_by(|a, b| far(a).total_cmp(&far(b)));
-        *open.or(all.iter().min_by(|a, b| far(a).total_cmp(&far(b)))).unwrap_or(&near)
-    }
-}
-
-/// Columns or rows from the start, from the end, or from the middle.
-#[derive(Clone, Copy)]
-pub enum Spot { Start(i32), End(i32), Mid(i32) }
 
 /// All screens together.
 pub fn whole(screens: &[Screen]) -> RECT {
@@ -235,29 +196,58 @@ impl Desk {
     }
 }
 
-/// The place of a widget on the screen, in pixels.
-pub fn on_screen(w: &Widget, s: &Screen) -> Rect {
-    let (sw, sh) = ((s.work.right - s.work.left) as f32 / s.scale, (s.work.bottom - s.work.top) as f32 / s.scale);
-    // On a smaller screen than before it stays in sight, without forgetting its place.
-    let (width, height) = (w.w.min(sw), w.h.min(sh));
-    let (x, y) = (w.x.clamp(0.0, sw - width), w.y.clamp(0.0, sh - height));
-    let r = rect(x, y, width, height).times(s.scale);
+/// A place on a screen in pixels, from one in dp that are [small] times as large as usual.
+fn pixels(r: Rect, s: &Screen, small: f32) -> Rect {
+    let r = r.times(s.scale * small);
     rect((r.x + s.work.left as f32).round(), (r.y + s.work.top as f32).round(), r.w.round(), r.h.round())
 }
 
-fn taken(st: &State, screen: &str, but: u32) -> Vec<Rect> { st.widgets.iter().filter(|w| w.id != but && w.screen == screen).map(|w| rect(w.x, w.y, w.w, w.h)).collect() }
+/// The widgets that a screen shows, among them those whose own screen is not there now: how much smaller they are drawn there,
+/// and the place of each in dp of that size.
+fn shown(all: &[Widget], s: &Screen, screens: &[Screen], snap: bool) -> (f32, Vec<(u32, Rect)>) {
+    let kept: Vec<(u32, Kept)> = all.iter().filter_map(|w| {
+        let own = if w.screen.is_empty() { s.main } else { w.screen == s.name };
+        let guest = !own && s.main && !w.screen.is_empty() && !screens.iter().any(|o| o.name == w.screen);
+        (own || guest).then(|| (w.id, Kept::of(w, guest)))
+    }).collect();
+    let (small, places) = lay(&kept.iter().map(|k| k.1).collect::<Vec<_>>(), room(s), snap);
+    (small, kept.iter().map(|k| k.0).zip(places).collect())
+}
+
+/// Where the widgets of a setup lie on the main screen: how much smaller everything is, and the places in pixels.
+pub fn on_screen(all: &[Widget], main: &Screen, screens: &[Screen], snap: bool) -> (f32, Vec<(u32, Rect)>) {
+    let (small, places) = shown(all, main, screens, snap);
+    (small, places.into_iter().map(|(id, r)| (id, pixels(r, main, small))).collect())
+}
+
+/// The widgets of somebody who is new: the task and clock on the left, the small things on the right.
+pub const FIRST: &[Plan] = &[(Kind::Focus, Spot::Start(0), Spot::Start(0), 6, 4), (Kind::Todo, Spot::End(0), Spot::Start(0), 4, 3), (Kind::Timer, Spot::End(0), Spot::Start(3), 4, 2), (Kind::Water, Spot::End(2), Spot::Start(5), 2, 2), (Kind::Weather, Spot::End(0), Spot::Start(5), 2, 2)];
 
 impl App {
     fn main_screen(&self) -> Screen { self.screen_named("").clone() }
 
-    /// The widgets of somebody who is new: the task and clock on the left, the small things on the right.
-    pub fn first(&mut self) {
-        let screen = self.main_screen();
-        let g = Grid::of(&screen);
-        let right = (g.cols - 4).max(0);
-        for (kind, col, row, w, h) in [(Kind::Focus, 0, 0, 6, 4), (Kind::Todo, right, 0, 4, 3), (Kind::Timer, right, 3, 4, 2), (Kind::Water, right, 5, 2, 2), (Kind::Weather, right + 2, 5, 2, 2)] {
-            let r = g.free(g.cell(col, row, w, h), &taken(&self.st, "", 0));
-            self.st.widgets.push(Widget { id: self.st.free_id(), kind, x: r.x, y: r.y, w: r.w, h: r.h, ..Default::default() });
+    pub fn first(&mut self) { self.st.widgets = self.arrange(FIRST) }
+
+    fn shown_on(&self, s: &Screen) -> (f32, Vec<(u32, Rect)>) { shown(&self.st.widgets, s, &self.screens, self.st.snap) }
+
+    /// From now on the widgets of a screen belong where they lie on it now. What somebody moves there would not fit to their
+    /// places on another screen.
+    fn stay(&mut self, s: &Screen) {
+        let (small, places) = self.shown_on(s);
+        let (w, h) = room(s);
+        for (id, r) in places {
+            let Some(widget) = self.st.widget_mut(id).filter(|w| w.screen.is_empty() || w.screen == s.name) else { continue };
+            (widget.x, widget.y, widget.w, widget.h, widget.room) = (r.x, r.y, r.w, r.h, [w, h, small]);
+        }
+    }
+
+    /// Notes for which screen the widgets of an older version were laid out, as long as they fit.
+    fn note_rooms(&mut self) {
+        for s in self.screens.clone() {
+            let (w, h) = room(&s);
+            let own = |k: &Widget| if k.screen.is_empty() { s.main } else { k.screen == s.name };
+            if !self.st.widgets.iter().filter(|k| own(k)).all(|k| k.room[2] == 0.0 && k.x + k.w <= w + 0.5 && k.y + k.h <= h + 0.5) || self.shown_on(&s).0 < 1.0 { continue }
+            for k in self.st.widgets.iter_mut().filter(|k| own(k)) { k.room = [w, h, 1.0] }
         }
     }
 
@@ -275,17 +265,12 @@ impl App {
         new
     }
 
-    /// New widgets in cells of the main screen, each where it was meant to be or as near to it as there is room.
-    pub fn arrange(&self, places: &[(Kind, Spot, Spot, i32, i32)]) -> Vec<Widget> {
-        let g = Grid::of(&self.main_screen());
-        let mut all: Vec<Widget> = Vec::new();
-        let at = |s: Spot, many: i32, size: i32| match s { Spot::Start(n) => n, Spot::End(n) => many - size - n, Spot::Mid(n) => (many - size) / 2 + n }.clamp(0, (many - size).max(0));
-        for (kind, col, row, w, h) in places {
-            let taken: Vec<Rect> = all.iter().map(|w| rect(w.x, w.y, w.w, w.h)).collect();
-            let r = g.free(g.cell(at(*col, g.cols, *w), at(*row, g.rows, *h), *w, *h), &taken);
-            all.push(Widget { id: all.len() as u32 + 1, x: r.x, y: r.y, w: r.w, h: r.h, ..self.fresh(*kind) });
-        }
-        all
+    /// New widgets in cells of the main screen, as [plan] lays them out.
+    pub fn arrange(&self, places: &[Plan]) -> Vec<Widget> {
+        let s = self.main_screen();
+        let (w, h) = room(&s);
+        let (small, there) = plan(places, (w, h), s.scale);
+        places.iter().zip(there).enumerate().map(|(i, (p, r))| Widget { id: i as u32 + 1, x: r.x, y: r.y, w: r.w, h: r.h, room: [w, h, small], ..self.fresh(p.0) }).collect()
     }
 
     pub fn add(&mut self, kind: Kind) {
@@ -295,10 +280,17 @@ impl App {
         let s = self.screen_at(at.x, at.y).clone();
         let screen = if s.main { String::new() } else { s.name.clone() };
         let ((w, h), _) = kind.size();
-        let near = rect((at.x - s.work.left) as f32 / s.scale - span(w) / 2.0, (at.y - s.work.top) as f32 / s.scale - span(h) / 2.0, span(w), span(h));
-        let r = Grid::of(&s).free(near, &taken(&self.st, &screen, 0));
-        let new = Widget { id: self.st.free_id(), screen, x: r.x, y: r.y, w: r.w, h: r.h, ..self.fresh(kind) };
-        self.st.widgets.push(new);
+        self.stay(&s);
+        // Where everything is taken, it all gets a little smaller. A guest is what looks for room.
+        let small = self.shown_on(&s).0;
+        let (all_w, all_h) = room(&s);
+        let near = rect(((at.x - s.work.left) as f32 / s.scale / small - span(w) / 2.0).max(0.0), ((at.y - s.work.top) as f32 / s.scale / small - span(h) / 2.0).max(0.0), span(w), span(h));
+        let id = self.st.free_id();
+        let mut kept: Vec<(u32, Kept)> = self.st.widgets.iter().filter(|w| w.screen == screen).map(|w| (w.id, Kept::of(w, false))).collect();
+        kept.push((id, Kept { at: near, room: [all_w, all_h, small], guest: true }));
+        let (small, places) = lay(&kept.iter().map(|k| k.1).collect::<Vec<_>>(), (all_w, all_h), self.st.snap);
+        self.st.widgets.push(Widget { id, screen, ..self.fresh(kind) });
+        for ((id, _), r) in kept.iter().zip(places) { if let Some(w) = self.st.widget_mut(*id) { (w.x, w.y, w.w, w.h, w.room) = (r.x, r.y, r.w, r.h, [all_w, all_h, small]) } }
         self.edit(true);
     }
 
@@ -378,6 +370,8 @@ impl App {
     /// Sends every widget to its place. With [now] they are there at once.
     pub fn settle(&mut self, now: bool) {
         let Some(parent) = self.desk.middle.clone() else { return };
+        self.note_rooms();
+        let places: HashMap<u32, (Rect, f32)> = self.screens.iter().flat_map(|s| { let (small, all) = self.shown_on(s); all.into_iter().map(move |(id, r)| (id, (pixels(r, s, small), s.scale * small))) }).collect();
         let st = &self.st;
         self.desk.slots.retain(|s| {
             let stays = st.widgets.iter().any(|w| w.id == s.id);
@@ -385,8 +379,7 @@ impl App {
             stays
         });
         for w in &self.st.widgets {
-            let screen = self.screen_named(&w.screen);
-            let (goal, scale) = (on_screen(w, screen), screen.scale);
+            let Some(&(goal, scale)) = places.get(&w.id) else { continue };
             let at = match self.desk.slots.iter().position(|s| s.id == w.id) {
                 Some(at) => at,
                 None => {
@@ -738,47 +731,54 @@ impl App {
         };
         for (spring, to) in self.desk.slots[i].place.iter_mut().zip([goal.x, goal.y, goal.w, goal.h]) { spring.jump(to) }
         self.desk.slots[i].stale = true;
-        self.desk.ghosted = if self.st.snap { let (s, r) = self.landing(id, goal); Some(on_screen(&Widget { x: r.x, y: r.y, w: r.w, h: r.h, ..Default::default() }, &s)) } else { None };
+        self.desk.ghosted = if self.st.snap { let (s, r, small) = self.landing(id, goal); Some(pixels(r, &s, small)) } else { None };
     }
 
-    /// Where something that lies at [at] would come to rest: the screen, and the place on it in dp.
-    fn landing(&self, id: u32, at: Rect) -> (Screen, Rect) {
+    /// Where something that lies at [at] would come to rest: the screen, the place on it in dp, and how much smaller those are there.
+    fn landing(&self, id: u32, at: Rect) -> (Screen, Rect, f32) {
         let (cx, cy) = at.middle();
         let s = self.screen_at(cx as i32, cy as i32).clone();
         // It keeps its size in dp on a screen with another scale.
         let was = self.desk.slots.iter().find(|s| s.id == id).map_or(s.scale, |s| s.scale);
-        let r = rect((at.x - s.work.left as f32) / s.scale, (at.y - s.work.top as f32) / s.scale, at.w / was, at.h / was);
+        let (small, there) = self.shown_on(&s);
+        let (w, h) = { let (w, h) = room(&s); (w / small, h / small) };
+        let r = rect((at.x - s.work.left as f32) / s.scale / small, (at.y - s.work.top as f32) / s.scale / small, (at.w / was).min(w), (at.h / was).min(h));
         if !self.st.snap {
-            let (w, h) = ((s.work.right - s.work.left) as f32 / s.scale, (s.work.bottom - s.work.top) as f32 / s.scale);
-            return (s, rect(r.x.clamp(0.0, (w - r.w).max(0.0)), r.y.clamp(0.0, (h - r.h).max(0.0)), r.w, r.h));
+            return (s, rect(r.x.clamp(0.0, (w - r.w).max(0.0)), r.y.clamp(0.0, (h - r.h).max(0.0)), r.w, r.h), small);
         }
-        let name = if s.main { "" } else { &s.name };
-        let r = Grid::of(&s).free(r, &taken(&self.st, name, id));
-        (s, r)
+        let taken: Vec<Rect> = there.iter().filter(|t| t.0 != id).map(|t| t.1).collect();
+        let least = self.st.widget(id).map_or((1, 1), |w| w.kind.size().1);
+        let r = Grid::of((w, h)).free(r, &taken, least);
+        (s, r, small)
     }
 
     fn drop_it(&mut self, id: u32) {
         self.desk.ghosted = None;
         let Some(at) = self.desk.slots.iter().find(|s| s.id == id).map(Slot::area) else { return };
-        let (s, r) = self.landing(id, at);
+        let (s, r, small) = self.landing(id, at);
+        self.stay(&s);
+        let all = room(&s);
         if let Some(w) = self.st.widget_mut(id) {
             w.screen = if s.main { String::new() } else { s.name };
-            (w.x, w.y, w.w, w.h) = (r.x, r.y, r.w, r.h);
+            (w.x, w.y, w.w, w.h, w.room) = (r.x, r.y, r.w, r.h, [all.0, all.1, small]);
         }
         self.settle(false);
     }
 
-    /// Puts every widget back into cells, one after the other.
+    /// Puts every widget back into cells, one after the other. Where there are too few of them, everything gets a little smaller.
     pub fn tidy(&mut self) {
-        let mut done: Vec<(String, Rect)> = Vec::new();
-        for i in 0..self.st.widgets.len() {
-            let w = &self.st.widgets[i];
-            let grid = Grid::of(self.screen_named(&w.screen));
-            let taken: Vec<Rect> = done.iter().filter(|d| d.0 == w.screen).map(|d| d.1).collect();
-            let r = grid.free(rect(w.x, w.y, w.w, w.h), &taken);
-            done.push((w.screen.clone(), r));
-            let w = &mut self.st.widgets[i];
-            (w.x, w.y, w.w, w.h) = (r.x, r.y, r.w, r.h);
+        for s in self.screens.clone() {
+            self.stay(&s);
+            let (small, places) = self.shown_on(&s);
+            let (w, h) = room(&s);
+            let cells = |small: f32| {
+                let grid = Grid::of((w / small, h / small));
+                places.iter().try_fold(Vec::new(), |mut done: Vec<Rect>, (_, r)| { done.push(grid.open(*r, &done)?); Some(done) })
+            };
+            let Some((small, all)) = (0..12).map(|n| small * 0.94f32.powi(n)).find_map(|s| Some((s, cells(s)?))) else { continue };
+            for ((id, _), r) in places.iter().zip(all) {
+                if let Some(k) = self.st.widget_mut(*id).filter(|k| k.screen.is_empty() || k.screen == s.name) { (k.x, k.y, k.w, k.h, k.room) = (r.x, r.y, r.w, r.h, [w, h, small]) }
+            }
         }
     }
 
@@ -931,13 +931,6 @@ mod tests {
     fn screen(w: i32, h: i32, scale: f32) -> Screen { Screen { name: "a".into(), area: RECT { left: 0, top: 0, right: w, bottom: h }, work: RECT { left: 0, top: 0, right: w, bottom: h - (40.0 * scale) as i32 }, scale, main: true } }
 
     #[test]
-    fn the_grid_lies_in_the_middle() {
-        let g = Grid::of(&screen(1920, 1080, 1.0));
-        assert_eq!((g.cols, g.rows, g.left, g.top), (19, 10, 60.0, 52.0));
-        assert_eq!(Grid::of(&screen(3840, 2160, 2.0)), g);
-    }
-
-    #[test]
     fn what_lies_too_low_is_found() {
         use crate::tasks::Kin::*;
         // As it was found once: an ordinary window above the bar (1) and the island (2). The widgets (3) lie below all others.
@@ -968,20 +961,15 @@ mod tests {
     }
 
     #[test]
-    fn nothing_lands_on_something_else() {
-        let g = Grid::of(&screen(1920, 1080, 1.0));
-        let there = g.cell(3, 3, 4, 3);
-        let r = g.free(there, &[there]);
-        assert!(!r.meets(&there));
-        assert!((r.x - there.x).hypot(r.y - there.y) <= 3.0 * PITCH + 1.0);
-        assert_eq!(g.free(there.moved(20.0, -30.0), &[]), there);
-    }
-
-    #[test]
     fn widgets_stay_in_sight_on_a_smaller_screen() {
-        let w = Widget { x: 1500.0, y: 900.0, w: 360.0, h: 264.0, ..Default::default() };
-        let r = on_screen(&w, &screen(1366, 768, 1.0));
-        assert!(r.right() <= 1366.0 && r.bottom() <= 728.0);
+        let w = Widget { id: 1, x: 1500.0, y: 900.0, w: 360.0, h: 264.0, ..Default::default() };
+        let (small, screen) = (screen(1366, 768, 1.0), screen(1920, 1080, 1.0));
+        let other = Widget { id: 2, screen: "gone".into(), ..w.clone() };
+        let (_, all) = on_screen(&[w.clone(), other], &small, &[small.clone()], true);
+        assert!(all.len() == 2 && all.iter().all(|a| a.1.right() <= 1366.0 && a.1.bottom() <= 728.0) && !all[0].1.meets(&all[1].1));
+        // One that has a screen of its own is not shown on this one.
+        let second = Screen { name: "b".into(), main: false, ..screen.clone() };
+        assert_eq!(on_screen(&[Widget { screen: "b".into(), ..w }], &screen, &[screen.clone(), second], true).1, []);
     }
 
     #[test]
@@ -990,18 +978,5 @@ mod tests {
         (left.area.left, left.area.right) = (-1280, 0);
         let all = whole(&[screen(1920, 1080, 1.0), left]);
         assert_eq!((all.left, all.top, all.right, all.bottom), (-1280, 0, 1920, 1080));
-    }
-
-    #[test]
-    fn every_size_fits_the_middle() {
-        for s in [screen(1920, 1080, 1.0), screen(1366, 768, 1.0), screen(2560, 1440, 1.25)] {
-            let g = Grid::of(&s);
-            let (w, h) = ((s.work.right - s.work.left) as f32 / s.scale, (s.work.bottom - s.work.top) as f32 / s.scale);
-            for cols in 1..=g.cols.min(6) { for rows in 1..=g.rows.min(4) {
-                let there = rect((w - span(cols)) / 2.0 + 20.0, (h - span(rows)) / 2.0 - 20.0, span(cols), span(rows));
-                let (x, y) = g.free(there, &[]).middle();
-                assert!((x - w / 2.0).abs() < 0.1 && (y - h / 2.0).abs() < 0.1, "{cols} {rows} {x} {y}");
-            } }
-        }
     }
 }

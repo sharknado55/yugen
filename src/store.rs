@@ -74,6 +74,9 @@ pub struct Widget {
     pub y: f32,
     pub w: f32,
     pub h: f32,
+    /// Width and height of the free area it was placed in, in dp, and how much smaller everything was drawn there. All 0 when
+    /// that is not known, see `lay.rs`.
+    pub room: [f32; 3],
 
     // Choices. Each widget reads only its own.
     pub clock: bool,
@@ -121,7 +124,7 @@ pub struct Widget {
 impl Default for Widget {
     fn default() -> Self {
         Widget {
-            id: 0, kind: Kind::Focus, screen: String::new(), x: 0.0, y: 0.0, w: 0.0, h: 0.0,
+            id: 0, kind: Kind::Focus, screen: String::new(), x: 0.0, y: 0.0, w: 0.0, h: 0.0, room: [0.0; 3],
             clock: true, date: true, task: true, also: false, middle: false, face: 0, whole: None, words: 100,
             one: true, count: true, minutes: 25, goal: 8, place: None, fahrenheit: false, hours: true, days: true, seconds: false,
             text: String::new(), day: String::new(), picture: String::new(), apps: Vec::new(), names: false, steps: Vec::new(), ticked: Vec::new(),

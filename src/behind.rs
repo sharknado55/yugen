@@ -196,7 +196,7 @@ impl App {
         }
         if self.moving.watched.as_ref().is_some_and(|w| w.spots == spots && w.look == *look) || self.moving.watched.is_none() && spots.is_empty() { return }
         self.behind.retain(|who, _| spots.iter().any(|s| s.who == *who));
-        let without = [self.panel.window, self.find.window, self.start.window, self.isle.window].into_iter().chain(self.bars().map(|b| b.window)).chain(self.bar.peek.windows()).chain(self.switch.windows()).chain(tasks::hidden()).map(|w| w.0 as isize).collect();
+        let without = [self.panel.window, self.find.window, self.start.window, self.isle.window].into_iter().chain(self.bars().map(|b| b.window)).chain(self.bar.peek.windows()).chain(self.switch.windows()).chain(crate::hidden::lists()).map(|w| w.0 as isize).collect();
         // Without glass only the colour matters.
         let often = std::time::Duration::from_millis(if self.st.glassy() { 50 } else { 5000 });
         let w = Watch { spots, without, desk: self.desk.window.0 as isize, often, look: look.clone() };

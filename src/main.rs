@@ -20,10 +20,13 @@ mod games;
 mod geo;
 mod glyph;
 mod gpu;
+mod hidden;
 mod hotkeys;
 mod install;
 mod index;
 mod isle;
+mod lay;
+mod letters;
 mod glow;
 mod live;
 mod media;
@@ -159,6 +162,10 @@ pub enum Mail {
     /// A setup from a file, or what is wrong with it.
     Setup(std::result::Result<sets::Setup, String>),
     Ground(RECT, tasks::Ground),
+    /// The copy of a font that somebody added.
+    Font(std::result::Result<std::path::PathBuf, String>),
+    /// What came of looking for the hidden icons.
+    Tray(hidden::Found),
     /// About the film that is the wallpaper.
     Live(live::News),
     /// What lies behind a pane of glass now. Nothing when that is only the wallpaper.
@@ -597,6 +604,8 @@ impl App {
             Mail::Windows(list) => self.windows_came(list),
             Mail::Ground(screen, ground) => if self.st.bar.on || self.st.isle.on { self.stand(screen, ground) },
             Mail::Guarded(yes) => self.guarded(yes),
+            Mail::Font(file) => self.font_came(file),
+            Mail::Tray(found) => self.panel.found(found),
             Mail::Sound(loud, muted) => if (loud, muted) != self.sound && !self.panel.sliding() {
                 self.sound = (loud, muted);
                 (self.bar.stale, self.panel.stale, self.isle.stale) = (true, true, true);

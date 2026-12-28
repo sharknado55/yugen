@@ -50,7 +50,7 @@ Fourteen pictures come with Yugen, and twelve moving ones from [Afterglow](https
 
 <img src="pictures/settings.jpg" alt="The Look page in the settings, with the four materials and their sliders">
 
-- **Your look:** accent colour, fonts, icons, rounding, blur, and the size of nearly everything.
+- **Your look:** accent colour, fonts (your own files too), icons, rounding, blur, and the size of nearly everything.
 - **Setups:** six ready-made desktops. Save your own, and export or import them as a file.
 - **Touch:** scroll with a finger, hold for the menu.
 

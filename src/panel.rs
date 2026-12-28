@@ -12,7 +12,7 @@ use crate::behind::seen;
 use crate::store::{whole_day, Edge, Glass, Icons, Kind, Look, Part, Place, Task, Widget, ENGINES};
 use crate::ui::{act, hit, Act, Ui, Zone};
 use crate::status::{self, Ask, Net};
-use crate::{aside, day, send, index, mixer, more, sets, tasks, weather, App, Mail, Mouse, Who};
+use crate::{aside, day, hidden, send, index, mixer, more, sets, tasks, weather, App, Mail, Mouse, Who};
 use std::{collections::HashMap, rc::Rc, time::{Duration, Instant}};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -123,7 +123,8 @@ enum Item {
     /// One large picture with a way to the ones beside it.
     Show { key: String, name: String, more: String, last: Act, next: Act },
     /// A font, written in itself.
-    Face { font: String, name: String, chosen: bool, go: Act },
+    /// [gone] takes away one that somebody added.
+    Face { font: String, name: String, chosen: bool, go: Act, gone: Option<Act> },
     /// Room for several lines of text.
     Area { slot: usize, hint: &'static str },
     Step { name: &'static str, value: String, less: Act, more: Act },
@@ -204,6 +205,8 @@ pub struct Panel {
     /// Its place on the screen, in pixels.
     area: Rect,
     pub scale: f32,
+    /// What there is instead of the list of hidden icons.
+    tray: Option<hidden::Found>,
     /// Where it was opened, and whether it grows from there or lies in the middle.
     anchor: (i32, i32, bool),
     /// An upright bar it lies beside: at which edge, where things in front of that begin, and what it came out of.
@@ -227,7 +230,7 @@ pub struct Panel {
     /// The glass in use is the clear one.
     pub clear: bool,
     /// The names of fonts or wallpapers, read when their page opens.
-    names: Vec<String>,
+    pub names: Vec<String>,
     hover: Option<usize>,
     press: Option<usize>,
     pressed: Spring,
@@ -242,7 +245,7 @@ pub struct Panel {
     draft: Task,
     cities: Vec<Place>,
     turn: u32,
-    said: String,
+    pub said: String,
     recording: bool,
     /// Where the drop in the list at the side is.
     shelf: Flow,
@@ -261,7 +264,7 @@ pub struct Panel {
 impl Panel {
     pub fn new(gpu: &Gpu, window: HWND) -> Result<Panel> {
         let mut panel = Panel {
-            window, target: None, glass: None, layer: None, drop: Drop::new(), home: Rect::default(), from_bar: false, of: Who::Bar, source: None, show: Spring::new(0.0, CALM), stage: Stage::default(), page: None, up: Spring::new(0.0, (0.84, 520.0)), area: Rect::default(), scale: 1.0, leans: None, next: None, stays: false, anchor: (0, 0, false), zones: Vec::new(), slots: Vec::new(), slides: Vec::new(), faces: HashMap::new(), slide: None, gliders: HashMap::new(), round: 0.5, clear: false, names: Vec::new(),
+            window, tray: None, target: None, glass: None, layer: None, drop: Drop::new(), home: Rect::default(), from_bar: false, of: Who::Bar, source: None, show: Spring::new(0.0, CALM), stage: Stage::default(), page: None, up: Spring::new(0.0, (0.84, 520.0)), area: Rect::default(), scale: 1.0, leans: None, next: None, stays: false, anchor: (0, 0, false), zones: Vec::new(), slots: Vec::new(), slides: Vec::new(), faces: HashMap::new(), slide: None, gliders: HashMap::new(), round: 0.5, clear: false, names: Vec::new(),
             hover: None, press: None, pressed: Spring::new(1.0, POP), focus: None, flows: HashMap::new(), scroll: Spring::far(0.0, SWIFT), mouse: (-1.0, -1.0), tall: 0.0, fields: Vec::new(), slot: None, draft: Task::default(),
             cities: Vec::new(), turn: 0, said: String::new(), recording: false, shelf: Flow::new(0.0), from: (0.0, 0.0), came: 9.0, old: None, away: Spring::new(0.0, (1.0, 700.0)), was: String::new(), fixed: 0, blink: (true, Instant::now()), stale: false,
         };
@@ -294,6 +297,8 @@ impl Panel {
     /// The page that is open, if it is not just going away.
     pub fn shown(&self) -> Option<Page> { self.page.filter(|_| self.up.goal > 0.0) }
     pub fn closed(&self) -> bool { self.shown().is_none() }
+    pub fn found(&mut self, tray: hidden::Found) { if self.shown() == Some(Page::Hidden) { (self.tray, self.stale) = (Some(tray), true) } }
+
     /// What scrolls, how far, and its scale.
     pub fn reel(&mut self) -> Option<(&mut Spring, f32, f32)> { let most = self.tall - self.area.h / self.scale; (self.up.goal > 0.0).then_some((&mut self.scroll, most, self.scale)) }
     pub fn beside_bar(&self) -> bool { matches!(self.shown(), Some(Page::Quick | Page::App | Page::Hidden | Page::Power | Page::Music | Page::Mixer)) || self.from_bar && !self.closed() }
@@ -437,10 +442,11 @@ impl App {
         let there = self.panel.page.is_some();
         // From one page of the settings to the next only the page itself changes.
         let turns = there && large(page) && self.panel.up.goal > 0.0 && self.panel.page.is_some_and(large);
-        tasks::show_hidden(None);
+        hidden::show(None);
         let peek = self.take_peek();
         let old = if turns { self.items().into_iter().next().map_or(String::new(), |i| match i { Item::Title(t) | Item::Back(t, _) => t, _ => String::new() }) } else { String::new() };
         let p = &mut self.panel;
+        p.tray = None;
         p.page = Some(page);
         let leans = p.next.take().or(p.leans.filter(|_| p.stays));
         p.stays = false;
@@ -546,7 +552,7 @@ impl App {
     pub fn close_panel(&mut self) {
         if self.panel.recording { self.record(false) }
         if matches!(self.panel.page, Some(Page::Hello(_))) { self.st.welcomed = true }
-        if self.panel.page == Some(Page::Hidden) { tasks::show_hidden(None) }
+        if self.panel.page == Some(Page::Hidden) { hidden::show(None) }
         let p = &mut self.panel;
         (p.up.goal, p.show.goal, p.slot) = (0.0, 0.0, None);
         if p.page == Some(Page::Start) && self.start.open { crate::come(self.start.window) }
@@ -827,7 +833,7 @@ impl App {
                     name: "Icons of apps", kind: Kinds::Icons, names: vec!["White", "Accent", "Original"], chosen: match l.icons { Icons::White => 0, Icons::Accent => 1, Icons::Colour => 2 },
                     go: [Icons::White, Icons::Accent, Icons::Colour].map(|i| act(move |a| a.st.look.icons = i)).into(),
                 });
-                all.push(row("", "Font", if l.font.is_empty() { FONT } else { &l.font }, act(|a| a.open(Page::Font))));
+                all.push(row("", "Font", if l.font.is_empty() || !self.gpu.knows(&l.font) { FONT } else { &l.font }, act(|a| a.open(Page::Font))));
                 all.push(Item::Group(signs::GAUGE, "Shape and movement"));
                 all.push(range("Round corners", l.round, |l| &mut l.round));
                 all.push(Item::Range { name: "Speed of movements", value: l.speed, text: if l.speed == 0.0 { "Off".into() } else { percent(l.speed) }, hue: false, set: set(|a, to| a.st.look.speed = if to < 0.03 { 0.0 } else { to }) });
@@ -836,13 +842,16 @@ impl App {
             }
             Page::Font => {
                 all.push(Item::Back("Font".into(), Page::Look));
-                let now = if self.st.look.font.is_empty() { FONT } else { &self.st.look.font };
+                let now = if self.st.look.font.is_empty() || !self.gpu.knows(&self.st.look.font) { FONT } else { &self.st.look.font };
                 let mut own = self.gpu.own.clone();
-                own.sort_by_key(|n| n != FONT);
+                let added = |n: &String| self.gpu.added.iter().any(|a| a.0 == *n);
+                own.sort_by_key(|n| (n != FONT, !added(n)));
+                all.push(row(signs::PLUS, "Add a font file", "", act(|_| sets::choose(sets::For::Font))));
+                if !self.panel.said.is_empty() { all.push(Item::Note(self.panel.said.clone())) }
                 for name in own.iter().chain(&self.panel.names) {
                     let font = if name == FONT { String::new() } else { name.clone() };
                     let to = font.clone();
-                    all.push(Item::Face { font, name: name.clone(), chosen: name == now, go: act(move |a| a.st.look.font = to.clone()) });
+                    all.push(Item::Face { font, name: name.clone(), chosen: name == now, go: act(move |a| a.st.look.font = to.clone()), gone: added(name).then(|| { let name = name.clone(); act(move |a| a.remove_font(&name)) }) });
                 }
             }
             Page::Walls => {
@@ -1057,9 +1066,17 @@ impl App {
             Page::Power => for (what, name, sign) in [(tasks::Off::Lock, "Lock", signs::LOCK), (tasks::Off::Sleep, "Sleep", signs::MOON), (tasks::Off::Restart, "Restart", signs::AGAIN), (tasks::Off::Down, "Shut down", signs::QUIT)] {
                 all.push(row(sign, name, "", act(move |a| { a.close_panel(); a.after(300, act(move |_| tasks::power(what))) })));
             },
-            Page::Hidden => match tasks::hidden_size() {
+            Page::Hidden => match hidden::size() {
                 Some((_, h)) => all.push(Item::Space(h as f32 / self.panel.scale)),
-                None => all.push(Item::Note("No hidden icons".into())),
+                None => match &self.panel.tray {
+                    None => all.push(Item::Note("Looking for icons".into())),
+                    Some(hidden::Found::Nothing) => all.push(Item::Note("No hidden icons".into())),
+                    Some(hidden::Found::Icons(icons)) => for icon in icons { let one = icon.clone(); all.push(row("", &icon.name, "", act(move |a| a.press_icon(&one, false)))) },
+                    Some(hidden::Found::Unread) => {
+                        all.push(Item::Note("Windows did not let Yugen read the hidden icons.".into()));
+                        all.push(row(signs::DESKTOP, "Show the Windows taskbar", "", act(|a| a.lend_taskbar())));
+                    }
+                },
             },
             Page::App => {
                 let Some((app, wins, pinned)) = self.chosen_app() else { return all };
@@ -1228,7 +1245,7 @@ impl App {
         all
     }
 
-    fn wide(&self) -> f32 { match self.panel.page { Some(Page::Hidden) => tasks::hidden_size().map_or(190.0, |s| (s.0 as f32 / self.panel.scale + 20.0).max(60.0)), Some(Page::Menu(_)) => 290.0, Some(Page::Add) => 400.0, Some(Page::App | Page::Start) => 270.0, Some(Page::Quick | Page::Mixer) => 370.0, Some(Page::Music) => 380.0, Some(Page::Power) => 230.0,
+    fn wide(&self) -> f32 { match self.panel.page { Some(Page::Hidden) => hidden::size().map_or(if matches!(self.panel.tray, Some(hidden::Found::Icons(_) | hidden::Found::Unread)) { 290.0 } else { 190.0 }, |s| (s.0 as f32 / self.panel.scale + 20.0).max(60.0)), Some(Page::Menu(_)) => 290.0, Some(Page::Add) => 400.0, Some(Page::App | Page::Start) => 270.0, Some(Page::Quick | Page::Mixer) => 370.0, Some(Page::Music) => 380.0, Some(Page::Power) => 230.0,
         Some(page) if large(page) => { let w = self.screen_at(self.panel.anchor.0, self.panel.anchor.1).work; ((w.right - w.left) as f32 / self.panel.scale - 28.0).min(780.0) }
         _ => 440.0,
     } }
@@ -1319,6 +1336,11 @@ impl App {
         let big = self.panel.page.is_some_and(large);
         let tall: f32 = if big { HEAD + self.items().iter().skip(1).map(|i| self.tall(i)).sum::<f32>() + PAD } else { self.items().iter().map(|i| self.tall(i)).sum::<f32>() + 2.0 * edge };
         let beside = match self.panel.page { Some(Page::Widget(id) | Page::Dress(id) | Page::Note(id) | Page::Routine(id) | Page::Apps(id)) => self.desk.place_of(id), _ => None };
+        // The way on through the welcome is never below the edge of a low screen.
+        if matches!(self.panel.page, Some(Page::Hello(_))) {
+            let scale = self.screen_at(work.left, work.top).scale;
+            self.panel.scale = scale.min((work.bottom - work.top) as f32 * 0.9 / tall).max(scale * 0.7);
+        }
         let p = &mut self.panel;
         let s = p.scale;
         let (ww, wh) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
@@ -1427,11 +1449,17 @@ impl App {
             if a.panel.shown() != Some(Page::Hidden) { return }
             let p = &a.panel;
             // After a restart Explorer has not laid out its list yet.
-            let laid = tasks::hidden_laid().is_some();
-            if !laid { match turn { 0 => tasks::lay_hidden(false), 12 => tasks::lay_hidden(true), _ => {} } }
-            if p.drop.left() > 3.0 || !laid { return if turn < 50 { a.watch_hidden(turn + 1) } }
+            let laid = hidden::laid();
+            if !laid { match turn { 0 => { hidden::lay(false); hidden::look() } 12 => hidden::lay(true), _ => {} } }
+            // Whatever takes the place of the list needs no watching.
+            if a.panel.tray.is_some() && !laid { return a.keep_hidden() }
+            if !laid { return if turn < 100 { a.watch_hidden(turn + 1) } else { a.panel.found(hidden::Found::Unread) } }
+            // The glass takes the size of the list first.
+            let room = hidden::size().map_or(0.0, |s| s.0 as f32 + 20.0 * p.scale);
+            if p.drop.left() > 3.0 || (p.area.w - room).abs() > 3.0 { a.panel.stale = true; if turn < 160 { return a.watch_hidden(turn + 1) } }
+            let p = &a.panel;
             let at = (p.area.x + 10.0 * p.scale, p.area.y + 10.0 * p.scale);
-            tasks::show_hidden(Some((at.0 as i32, at.1 as i32)));
+            hidden::show(Some((at.0 as i32, at.1 as i32)));
             // Presses from before don't count.
             unsafe { for k in [VK_LBUTTON, VK_RBUTTON] { GetAsyncKeyState(k.0 as i32); } }
             a.keep_hidden();
@@ -1444,7 +1472,28 @@ impl App {
             let mut at = POINT::default();
             let pressed = unsafe { let _ = GetCursorPos(&mut at); [VK_LBUTTON, VK_RBUTTON, VK_ESCAPE].iter().any(|k| GetAsyncKeyState(k.0 as i32) != 0) };
             let inside = a.panel.area.has(at.x as f32, at.y as f32);
-            if pressed && !inside && crate::pretended().is_empty() || !tasks::hidden_shown() { a.close_panel() } else { a.keep_hidden() }
+            if pressed && !inside && crate::pretended().is_empty() || a.panel.tray.is_none() && !hidden::shown() { a.close_panel() } else { a.keep_hidden() }
+        }));
+    }
+
+    fn press_icon(&mut self, icon: &hidden::Icon, right: bool) {
+        self.close_panel();
+        // Its menu closes at once when something else comes to the front after it.
+        let icon = icon.clone();
+        self.after(120, act(move |_| hidden::press(&icon, right)));
+    }
+
+    /// Shows the taskbar of Windows until the pointer has been away from it for a while.
+    fn lend_taskbar(&mut self) {
+        self.close_panel();
+        hidden::lend(true);
+        self.watch_lent(-8);
+    }
+
+    fn watch_lent(&mut self, away: i32) {
+        self.after(250, act(move |a| {
+            if !hidden::LENT.load(std::sync::atomic::Ordering::Relaxed) { return }
+            if away > 10 { hidden::lend(false) } else { a.watch_lent(if hidden::on_lent() { 0 } else { away + 1 }) }
         }));
     }
 
@@ -1453,6 +1502,7 @@ impl App {
         let highs: Vec<f32> = items.iter().map(|i| self.tall(i)).collect();
         let menu = self.panel.page.is_some_and(menu);
         let shape = self.shape();
+        let tall_screen = { let a = self.screen_named("").area; (a.bottom - a.top) as f32 / (a.right - a.left).max(1) as f32 };
         let heard = self.heard();
         let (rail, left, room) = self.sides();
         let big = rail > 0.0;
@@ -1572,13 +1622,15 @@ impl App {
                             }
                         },
                         // Long lists: what cannot be seen only keeps its place.
-                        Item::Face { go, .. } if y + high < 0.0 || y > h => ui.zones.push(Zone { area: rect(left - 12.0, y + 1.0, wide + 24.0, high - 2.0), act: go.clone() }),
-                        Item::Face { font, name, chosen, go } => ui.button(rect(left - 12.0, y + 1.0, wide + 24.0, high - 2.0), 18.0, go.clone(), |p| {
+                        Item::Face { go, gone, .. } if y + high < 0.0 || y > h => for act in std::iter::once(go).chain(gone) { ui.zones.push(Zone { area: rect(left - 12.0, y + 1.0, wide + 24.0, high - 2.0), act: act.clone() }) },
+                        Item::Face { font, name, chosen, go, gone } => { ui.button(rect(left - 12.0, y + 1.0, wide + 24.0, high - 2.0), 18.0, go.clone(), |p| {
                             let before = p.gpu.write_in(font);
-                            p.text(name, left, middle(BODY), wide - 40.0, BODY, white(1.0), Side::Left, 1);
+                            p.text(name, left, middle(BODY), wide - 80.0, BODY, white(1.0), Side::Left, 1);
                             p.gpu.write_in(&before);
-                            if *chosen { p.icon(signs::CHECK, left + wide - 24.0, y + high / 2.0 - 11.0, 22.0, bright(accent)) }
-                        }),
+                            if *chosen { p.icon(signs::CHECK, left + wide - if gone.is_some() { 64.0 } else { 24.0 }, y + high / 2.0 - 11.0, 22.0, bright(accent)) }
+                        });
+                            if let Some(gone) = gone { ui.bare(rect(left + wide - 32.0, y + high / 2.0 - 18.0, 36.0, 36.0), signs::REMOVE, gone.clone()) }
+                        }
                         Item::Back(text, to) => {
                             let to = *to;
                             ui.bare(rect(left - 12.0, y - 2.0, 38.0, 38.0), signs::LEFT, act(move |a| if self::menu(to) { a.beside(to) } else { a.open(to) }));
@@ -1639,7 +1691,9 @@ impl App {
                             }
                         }
                         Item::Show { key, name, more, last, next } => {
-                            let spot = rect(left, y, wide, wide * shape);
+                            // A screen that stands on its side is shown whole, with room beside it.
+                            let slim = (wide * shape / tall_screen).min(wide);
+                            let spot = rect(left + (wide - slim) / 2.0, y, slim, wide * shape);
                             match sets.pictures.get(key) { Some(Some(b)) => ui.p.photo(b, spot, 18.0), _ => ui.p.fill(spot, 18.0, WELL) }
                             ui.p.frame(spot, 18.0, white(0.16), 1.0);
                             let line = spot.bottom() + 8.0;
@@ -1824,7 +1878,10 @@ impl App {
                     go(self);
                 }
             }
-            Mouse::Right | Mouse::Middle => {}
+            Mouse::Right => if let (Some(Page::Hidden), Some(hidden::Found::Icons(icons)), Some(at)) = (p.page, &p.tray, over) {
+                if let Some(icon) = icons.get(at).cloned() { self.press_icon(&icon, true) }
+            },
+            Mouse::Middle => {}
         }
     }
 

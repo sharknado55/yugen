@@ -350,6 +350,9 @@ fn covered(w: HWND) -> bool { space(unsafe { MonitorFromWindow(w, MONITOR_DEFAUL
 /// Hides or shows it, and those on other screens that have a bar. Its place stays free, so maximized windows end above it as before.
 pub fn show_tray(on: bool) {
     if !crate::pretended().is_empty() { return }
+    // Somebody asked to see it for a moment.
+    if !on && crate::hidden::LENT.load(Relaxed) { return }
+    crate::hidden::LENT.store(false, Relaxed);
     if let Some(t) = tray() { unsafe { let _ = ShowWindow(t, if on { SW_SHOWNA } else { SW_HIDE }); } }
     for t in trays() { unsafe { let _ = ShowWindow(t, if on || !covered(t) { SW_SHOWNA } else { SW_HIDE }); } }
     if on { free_strip(None); }
@@ -437,80 +440,6 @@ pub fn release(window: isize) {
     unsafe { SHAppBarMessage(ABM_REMOVE, &mut about); }
 }
 
-/// The list of hidden icons belongs to Explorer. Yugen only shows, moves and hides it.
-pub fn hidden() -> Option<HWND> { unsafe { FindWindowW(windows::core::w!("NotifyIconOverflowWindow"), None).ok().filter(|w| !w.is_invalid()) } }
-
-/// How large the list is, or how large it is going to be: Explorer gives it a size only when it is opened for the first time.
-pub fn hidden_size() -> Option<(i32, i32)> {
-    if !crate::pretended().is_empty() { return Some((92, 84)) }
-    hidden_laid().or_else(|| { let (n, w, h) = hidden_icons()?; (n > 0).then(|| hidden_room(n, w, h)) })
-}
-
-/// The size Explorer gave it.
-pub fn hidden_laid() -> Option<(i32, i32)> {
-    if !crate::pretended().is_empty() { return Some((92, 84)) }
-    let mut r = RECT::default();
-    unsafe { GetWindowRect(hidden()?, &mut r).ok()? }
-    Some((r.right - r.left, r.bottom - r.top)).filter(|s| s.0 > 20 && s.1 > 20)
-}
-
-/// As square as possible, like Explorer does it.
-fn hidden_room(n: i32, w: i32, h: i32) -> (i32, i32) {
-    let across = (1..).find(|c| c * c >= n).unwrap_or(1);
-    (across * w + 12, (n + across - 1) / across * h + 4)
-}
-
-fn ask(window: HWND, what: u32) -> Option<isize> {
-    let mut found = 0usize;
-    unsafe { (SendMessageTimeoutW(window, what, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 200, Some(&mut found)).0 != 0).then_some(found as isize) }
-}
-
-fn hidden_bar() -> Option<HWND> { unsafe { FindWindowExW(hidden()?, None, windows::core::w!("ToolbarWindow32"), None).ok().filter(|w| !w.is_invalid()) } }
-
-/// How many icons are hidden, and how large each is.
-fn hidden_icons() -> Option<(i32, i32, i32)> {
-    const TB_BUTTONCOUNT: u32 = WM_USER + 24;
-    const TB_GETBUTTONSIZE: u32 = WM_USER + 58;
-    let bar = hidden_bar()?;
-    let size = ask(bar, TB_GETBUTTONSIZE).unwrap_or(0);
-    let or = |n: isize| if n > 10 { n as i32 } else { 40 };
-    Some((ask(bar, TB_BUTTONCOUNT)? as i32, or(size & 0xFFFF), or(size >> 16 & 0xFFFF)))
-}
-
-/// Has Explorer open its list for the first time, by a press on the arrow of its taskbar. [last] gives it a size from here instead.
-pub fn lay_hidden(last: bool) {
-    if !crate::pretended().is_empty() { return }
-    unsafe {
-        if last {
-            let (Some(list), Some(bar), Some((w, h))) = (hidden(), hidden_bar(), hidden_size()) else { return };
-            let _ = SetWindowPos(list, None, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-            let _ = SetWindowPos(bar, None, 6, 2, w - 12, h - 4, SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-            return;
-        }
-        let Some(t) = tray() else { return };
-        let inside = |of: HWND, class| FindWindowExW(of, None, class, None).ok().filter(|w| !w.is_invalid());
-        let arrow = inside(t, windows::core::w!("TrayNotifyWnd")).and_then(|n| inside(n, windows::core::w!("Button")));
-        const BM_CLICK: u32 = 0xF5;
-        if let Some(a) = arrow { let _ = PostMessageW(a, BM_CLICK, WPARAM(0), LPARAM(0)); }
-    }
-}
-
-pub fn show_hidden(at: Option<(i32, i32)>) {
-    if !crate::pretended().is_empty() { return }
-    let Some(w) = hidden() else { return };
-    unsafe {
-        match at {
-            Some((x, y)) => {
-                let _ = SetWindowPos(w, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
-                let _ = SetForegroundWindow(w);
-            }
-            None => { let _ = ShowWindow(w, SW_HIDE); }
-        }
-    }
-}
-
-pub fn hidden_shown() -> bool { !crate::pretended().is_empty() || hidden().is_some_and(|w| unsafe { IsWindowVisible(w) }.as_bool()) }
-
 fn sign(process: u32) -> Vec<u16> { wide(&format!("Local\\YugenGuard{process}")) }
 
 /// Runs in a process of its own: waits until Yugen is gone, however that happened, and brings the taskbar back.
@@ -568,20 +497,12 @@ pub fn start_guard(windows: Vec<isize>) -> bool {
 mod tests {
     use super::*;
 
-    /// Only reads: how the windows lie now, and what Explorer says about its hidden icons.
+    /// Only reads: how the windows lie now.
     #[test]
     #[ignore]
     fn the_real_order_can_be_read() {
         let desk = unsafe { FindWindowExW(None, None, windows::core::w!("Progman"), None) }.unwrap();
         for (w, kin, top) in order(desk) { println!("{w} {kin:?} {top} {}", class(HWND(w as *mut _))) }
-        println!("hidden icons {:?}, laid {:?}, size {:?}", hidden_icons(), hidden_laid(), hidden_size());
-    }
-
-    #[test]
-    fn the_list_of_hidden_icons_is_almost_square() {
-        assert_eq!(hidden_room(4, 40, 40), (92, 84));
-        assert_eq!(hidden_room(7, 40, 40), (132, 124));
-        assert_eq!(hidden_room(1, 40, 40), (52, 44));
     }
 
     #[test]
