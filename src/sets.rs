@@ -7,7 +7,7 @@ use crate::geo::{rect, Rect};
 use crate::gpu::*;
 use crate::index::{self, Picture};
 use crate::panel::Page;
-use crate::store::{Isle, Bar, Glass, Kind, Look, Menu, Part, State, Widget};
+use crate::store::{put, Isle, Bar, Glass, Kind, Look, Menu, Part, State, Widget};
 use crate::{aside, day, pretended, send, signs, wall, App, Mail, Screen};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::{Path, PathBuf}};
@@ -89,10 +89,8 @@ fn own(name: &str) -> Option<PathBuf> {
     if name == YOURS { return fs::read_dir(folder).ok()?.flatten().map(|f| f.path()).find(|p| p.file_stem().is_some_and(|s| s == "yours")) }
     let (_, bytes) = WALLS.iter().find(|w| w.0 == name)?;
     let file = folder.join(format!("{}.jpg", name.to_lowercase()));
-    if fs::metadata(&file).map_or(true, |m| m.len() != bytes.len() as u64) {
-        fs::create_dir_all(folder).ok()?;
-        fs::write(&file, bytes).ok()?;
-    }
+    // Not only its size, which stays the same when a power cut leaves nothing but zeros.
+    if fs::read(&file).map_or(true, |b| b != *bytes) { put(&file, bytes).ok()? }
     Some(file)
 }
 
@@ -129,12 +127,12 @@ impl Setup {
         let folder = folder().join(safe(&self.name));
         fs::create_dir_all(&folder)?;
         let name = folder.join(format!("wallpaper-{}.{}", day::now(), kind_of(wall)));
-        fs::write(&name, wall)?;
+        put(&name, wall)?;
         for old in fs::read_dir(&folder)?.flatten().map(|f| f.path()) {
             let picture = old.file_name().is_some_and(|n| n.to_string_lossy().starts_with("wallpaper-"));
             if picture && old != name && Some(old.as_path()) != but { let _ = fs::remove_file(old); }
         }
-        fs::write(folder.join("setup.json"), serde_json::to_string_pretty(self)?)?;
+        put(&folder.join("setup.json"), serde_json::to_string_pretty(self)?.as_bytes())?;
         self.wall = Some(name);
         Ok(())
     }
@@ -239,9 +237,8 @@ impl App {
         // The one from before stays at hand.
         if !Path::new(&before).starts_with(&mine) && !Path::new(&before).starts_with(State::old()) && !Path::new(&before).starts_with(folder()) && before != file {
             if let Ok(bytes) = fs::read(&before) {
-                let _ = fs::create_dir_all(&mine);
                 if let Some(old) = own(YOURS) { let _ = fs::remove_file(old); }
-                let _ = fs::write(mine.join(format!("yours.{}", kind_of(&bytes))), bytes);
+                let _ = put(&mine.join(format!("yours.{}", kind_of(&bytes))), &bytes);
                 self.sets.pictures.remove(&format!("wall:{YOURS}"));
             }
         }
@@ -326,7 +323,7 @@ impl App {
                         (w.text, w.day, w.steps, w.ticked, w.picture, w.apps, w.place) = (now.text.clone(), now.day.clone(), now.steps.clone(), now.ticked.clone(), now.picture.clone(), now.apps.clone(), now.place.clone());
                     }
                 }
-                let _ = serde_json::to_string_pretty(&old).map(|t| fs::write(folder().join(safe(&old.name)).join("setup.json"), t));
+                let _ = serde_json::to_string_pretty(&old).map(|t| put(&folder().join(safe(&old.name)).join("setup.json"), t.as_bytes()));
             }
         }
         let mut before = self.as_setup(BEFORE);

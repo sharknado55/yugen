@@ -256,6 +256,8 @@ pub struct App {
     listens: bool,
     /// What was tried out in the welcome: the search and the Start menu.
     tried: [bool; 2],
+    /// The settings were damaged, and this is a new beginning.
+    pub lost: bool,
     pub sets: sets::Sets,
     /// While the wallpaper is read, and whether it has to be read once more.
     reading: (bool, bool),
@@ -1040,9 +1042,8 @@ fn main() -> Result<()> {
         let gpu = gpu::Gpu::new()?;
         store::State::move_in();
         if pretended().is_empty() { panel::starts_on() }
-        let new = !store::State::folder().join("state.json").exists();
         let tour = install::wants_tour();
-        let st = store::State::load();
+        let (st, found) = store::State::load();
         let screens = screens();
         let mut app = App {
             more: Vec::new(),
@@ -1063,6 +1064,7 @@ fn main() -> Result<()> {
             pulsed: ((0, 0), Instant::now() - Duration::from_secs(2)),
             listens: false,
             tried: [false; 2],
+            lost: found == store::Found::Lost,
             sets: sets::Sets::default(),
             reading: (false, false),
             second: 99,
@@ -1092,7 +1094,7 @@ fn main() -> Result<()> {
             quit: false,
             gpu, st,
         };
-        if new { app.first() }
+        if matches!(found, store::Found::New | store::Found::Lost) { app.first() }
         index::COLOUR.store(app.st.look.icons == store::Icons::Colour, Relaxed);
         app.saved.look = app.st.look.clone();
         app.wear();

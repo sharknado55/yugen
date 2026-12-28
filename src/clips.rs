@@ -120,7 +120,7 @@ pub fn lasting(all: &[Thing]) -> (Vec<Pin>, Vec<String>) {
 pub fn keep_picture(t: &Thing) {
     let What::Picture(p) = &t.what else { return };
     let file = pins().join(format!("{}.png", t.id));
-    if t.pinned { let _ = std::fs::create_dir_all(pins()); let _ = std::fs::write(file, &**p); } else { let _ = std::fs::remove_file(file); }
+    if t.pinned { let _ = crate::store::put(&file, p); } else { let _ = std::fs::remove_file(file); }
 }
 
 // The clipboard.

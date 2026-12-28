@@ -124,7 +124,7 @@ pub fn install(desktop: bool, now: impl Fn(Now)) -> Result<(), String> {
     fs::create_dir_all(&p.folder).map_err(|e| failed("The folder could not be made.", why(e)))?;
     // First beside the old one, so there is always a whole program.
     let new = p.folder.join("yugen.new");
-    let put = fs::write(&new, &me).and_then(|_| patient(|| fs::rename(&new, &to)));
+    let put = crate::store::put(&new, &me).and_then(|_| patient(|| fs::rename(&new, &to)));
     if let Err(e) = put { let _ = fs::remove_file(&new); return Err(failed("Yugen could not be copied.", why(e))) }
     now(Now::Adds);
     let _ = (fs::create_dir_all(&p.menu), fs::create_dir_all(&p.desktop));

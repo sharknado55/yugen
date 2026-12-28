@@ -150,7 +150,7 @@ fn kept(path: &str) -> Result<Picture> {
     let file = folder.join(format!("{name:016x}-1"));
     let fresh = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t.as_secs() < 7 * 86400);
     let side = crate::glyph::SIDE;
-    if let Some(kept) = fresh.then(|| std::fs::read(&file).ok()).flatten().filter(|k| k.len() == side * side) {
+    if let Some(kept) = fresh.then(|| std::fs::read(&file).ok()).flatten().filter(|k| k.len() == side * side && k.iter().any(|a| *a != 0)) {
         return Ok((side as u32, side as u32, kept.into_iter().flat_map(|a| [a; 4]).collect()));
     }
     let made = glyph(path)?;

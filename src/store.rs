@@ -3,7 +3,7 @@
 use crate::{day, signs};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::{fs, path::{Path, PathBuf}, sync::Mutex};
+use std::{fs, path::{Path, PathBuf}, sync::Mutex, time::{Duration, Instant}};
 use crate::geo::{rect, Rect};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_ITIME};
 
@@ -567,8 +567,23 @@ fn bring_along(from: &Path, to: &Path) {
     let _ = fs::copy(from.join("state.json"), to.join("state.json"));
 }
 
+/// Writes a file so that it is either the old one or the whole new one, even when the power goes off. Without the wait for the
+/// disk Windows may keep the name and lose what is in it, and the file is nothing but zeros afterwards.
+pub fn put(file: &Path, what: &[u8]) -> std::io::Result<()> {
+    if let Some(folder) = file.parent() { fs::create_dir_all(folder)? }
+    let new = file.with_file_name(format!("new-{}", file.file_name().unwrap_or_default().to_string_lossy()));
+    let done = fs::File::create(&new).and_then(|mut to| { std::io::Write::write_all(&mut to, what)?; to.sync_all() }).and_then(|_| fs::rename(&new, file));
+    if done.is_err() { let _ = fs::remove_file(&new); }
+    done
+}
+
+/// How the settings were found.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Found { Fine, New, /** Only the second copy could be read. */ Copy, /** Damaged, and there was no copy. */ Lost }
+
 static TURN: AtomicU64 = AtomicU64::new(0);
-static LAST: Mutex<u64> = Mutex::new(0);
+/// The last turn that was written, and when the second copy was.
+static LAST: Mutex<(u64, Option<Instant>)> = Mutex::new((0, None));
 
 impl State {
     /// `SERENITY_HOME` moves everything elsewhere, for trying things out.
@@ -582,14 +597,30 @@ impl State {
     /// Takes everything along from there, once. The old folder stays as it is.
     pub fn move_in() { if std::env::var_os("SERENITY_HOME").is_none() { bring_along(&Self::old(), &Self::folder()) } }
 
-    pub fn load() -> State {
-        let file = Self::folder().join("state.json");
-        let Ok(text) = fs::read_to_string(&file) else { return State::default().checked() };
-        serde_json::from_str::<State>(&text).unwrap_or_else(|_| {
-            // Never write over something that could not be read.
-            let _ = fs::copy(&file, Self::folder().join("state-unreadable.json"));
-            State::default()
-        }).checked()
+    pub fn load() -> (State, Found) {
+        let (st, found) = Self::load_from(&Self::folder());
+        (st.checked(), found)
+    }
+
+    fn load_from(folder: &Path) -> (State, Found) {
+        let (file, damaged) = (folder.join("state.json"), folder.join("state-damaged.json"));
+        let read = |f: &Path| {
+            // Right after Windows starts, something else may be looking at it.
+            let mut bytes = fs::read(f);
+            for _ in 0..20 { if bytes.is_ok() || !f.exists() { break } std::thread::sleep(Duration::from_millis(50)); bytes = fs::read(f) }
+            serde_json::from_slice::<State>(&bytes.ok()?).ok()
+        };
+        if let Some(st) = read(&file) {
+            // Yugen 1.0 went on with nothing at all after its file was damaged, and kept that.
+            let old = folder.join("state-unreadable.json");
+            if !st.widgets.is_empty() || st.bar.on || !old.exists() { return (st, Found::Fine) }
+            let _ = fs::rename(old, damaged);
+            return (State::default(), Found::Lost);
+        }
+        // Never write over something that could not be read.
+        let there = file.exists();
+        if there { let _ = fs::copy(&file, damaged); }
+        match read(&folder.join("state-copy.json")) { Some(st) => (st, Found::Copy), None => (State::default(), if there { Found::Lost } else { Found::New }) }
     }
 
     pub fn checked(mut self) -> State {
@@ -607,16 +638,15 @@ impl State {
     pub fn save(&self) { self.write(TURN.fetch_add(1, Relaxed) + 1) }
 
     fn write(&self, turn: u64) {
-        // A newer one may have been faster.
         let mut last = LAST.lock().unwrap();
-        if turn < *last { return }
-        *last = turn;
+        // A newer one was faster, or is on its way. The disk takes a moment for each.
+        if turn < last.0 || turn < TURN.load(Relaxed) { return }
+        last.0 = turn;
         let folder = Self::folder();
-        let _ = fs::create_dir_all(&folder);
-        let new = folder.join("state.new");
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            if fs::write(&new, text).is_ok() { let _ = fs::rename(&new, folder.join("state.json")); }
-        }
+        let Ok(text) = serde_json::to_string_pretty(self) else { return };
+        if put(&folder.join("state.json"), text.as_bytes()).is_err() { return }
+        // The second copy comes after the first is safe, so one of them always is.
+        if last.1.is_none_or(|t| t.elapsed().as_secs() >= 600) && put(&folder.join("state-copy.json"), text.as_bytes()).is_ok() { last.1 = Some(Instant::now()) }
     }
 
     /// Whether anything shows the wallpaper at all.
@@ -786,6 +816,33 @@ mod tests {
         assert_eq!(Edge::Left.beside(all, rect(8.0, 50.0, 56.4, 500.0)), rect(65.0, 0.0, 935.0, 600.0));
         assert_eq!(Edge::Right.front(928.0, rect(940.0, 0.0, 40.0, 40.0), 200.0, 300.0, all, 8.0), rect(728.0, 8.0, 200.0, 300.0));
         assert_eq!(Edge::Bottom.front(528.0, rect(480.0, 540.0, 40.0, 40.0), 200.0, 300.0, all, 8.0), rect(400.0, 228.0, 200.0, 300.0));
+    }
+
+    #[test]
+    fn damaged_settings_come_back() {
+        let folder = std::env::temp_dir().join(format!("yugen-damaged-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let (file, copy) = (folder.join("state.json"), folder.join("state-copy.json"));
+        let full = r#"{"widgets":[{"id":3,"kind":"Water"}]}"#.as_bytes();
+        assert_eq!(State::load_from(&folder).1, Found::New);
+        put(&file, full).unwrap();
+        assert_eq!(State::load_from(&folder).1, Found::Fine);
+        assert!(!folder.join("new-state.json").exists());
+        for bad in [vec![0; 5000], Vec::new(), full[..20].to_vec()] {
+            put(&file, &bad).unwrap();
+            let _ = fs::remove_file(&copy);
+            assert_eq!(State::load_from(&folder).1, Found::Lost);
+            assert_eq!(fs::read(folder.join("state-damaged.json")).unwrap(), bad);
+            put(&copy, full).unwrap();
+            let (st, found) = State::load_from(&folder);
+            assert_eq!((st.widgets.len(), found), (1, Found::Copy));
+        }
+        // What 1.0 left behind is mended once. Whoever takes everything away afterwards keeps it that way.
+        put(&file, br#"{"widgets":[],"welcomed":true}"#).unwrap();
+        put(&folder.join("state-unreadable.json"), &[0; 5000]).unwrap();
+        assert_eq!(State::load_from(&folder).1, Found::Lost);
+        assert_eq!(State::load_from(&folder).1, Found::Fine);
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

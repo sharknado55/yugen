@@ -694,6 +694,11 @@ impl App {
                 let next = act(move |a: &mut App| a.open(Page::Hello(step + 1)));
                 let back = act(move |a: &mut App| a.open(Page::Hello(step.max(1) - 1)));
                 match step {
+                    0 if self.lost => {
+                        all.push(Item::Title("Your settings got lost".into()));
+                        all.push(Item::Say("The file was damaged, probably because the computer lost its power. Yugen begins anew, and keeps a second copy from now on.".into()));
+                        all.push(Item::Say("Setups you kept are still there, two steps from here.".into()));
+                    }
                     0 => {
                         all.push(Item::Title("Welcome to Yugen".into()));
                         all.push(Item::Say("A calm desktop in glass: widgets behind your windows, a quick search, a bar, a Start menu and a dynamic island.".into()));
