@@ -7,7 +7,7 @@ use crate::geo::{rect, Rect};
 use crate::gpu::*;
 use crate::index::{self, Picture};
 use crate::panel::Page;
-use crate::store::{put, Isle, Bar, Glass, Kind, Look, Menu, Part, State, Widget};
+use crate::store::{put, Isle, Bar, Edge, Glass, Kind, Look, Menu, Part, State, Widget};
 use crate::{aside, day, pretended, send, signs, wall, App, Mail, Screen};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, path::{Path, PathBuf}};
@@ -31,6 +31,8 @@ pub struct Setup {
     /// Nothing leaves the island as it is.
     pub isle: Option<Isle>,
     pub widgets: Vec<Widget>,
+    /// What moves instead of the picture, as in [State::film]. Setups from before 1.1 don't know.
+    pub film: Option<String>,
     /// Its picture. One that comes with Yugen has only a name.
     #[serde(skip)]
     pub wall: Option<PathBuf>,
@@ -104,6 +106,14 @@ fn own(name: &str) -> Option<PathBuf> {
     Some(file)
 }
 
+/// Which of the wallpapers on the page is the one of Windows now, by its name, or nothing.
+pub fn in_use() -> String {
+    let now = PathBuf::from(current());
+    if now.parent() != Some(&State::folder().join("wallpapers")) { return String::new() }
+    let name = now.file_stem().unwrap_or_default().to_string_lossy().to_lowercase();
+    if name == "yours" { YOURS.into() } else { WALLS.iter().find(|w| w.0.to_lowercase() == name).map_or(String::new(), |w| w.0.into()) }
+}
+
 impl Setup {
     /// Holds everything from a file to what can be shown.
     fn checked(mut self) -> Setup {
@@ -116,7 +126,7 @@ impl Setup {
             for (n, most) in [(&mut w.x, 8000.0), (&mut w.y, 8000.0), (&mut w.w, 4000.0), (&mut w.h, 4000.0)] { *n = if n.is_finite() { n.clamp(0.0, most) } else { 100.0 } }
             (w.w, w.h) = (w.w.max(60.0), w.h.max(60.0));
             if !(w.room[..2].iter().all(|n| (200.0..20000.0).contains(n)) && (0.2..=1.0).contains(&w.room[2])) { w.room = [0.0; 3] }
-            (w.words, w.minutes, w.goal, w.strong, w.dark) = (w.words.clamp(70, 160), w.minutes.clamp(1, 180), w.goal.clamp(1, 20), w.strong.min(90), w.dark.min(80));
+            (w.words, w.minutes, w.goal, w.strong, w.dark) = (w.words.clamp(70, 160), w.minutes.clamp(1, 1439), w.goal.clamp(1, 20), w.strong.min(90), w.dark.min(80));
             w.round = w.round.map(|r| r.min(100));
         }
         self
@@ -128,6 +138,8 @@ impl Setup {
             let kept = Widget::default();
             (w.text, w.day, w.picture, w.apps, w.steps, w.ticked, w.place, w.screen) = (kept.text, kept.day, kept.picture, kept.apps, kept.steps, kept.ticked, None, String::new());
         }
+        // A video lies only on this computer.
+        self.film = self.film.filter(|f| crate::glow::of(f).is_some());
         self
     }
 
@@ -209,7 +221,7 @@ impl App {
             For::Film => { self.moving.said.clear(); self.st.film = file; self.panel.stale = true }
             For::Export(name) => {
                 let Some(s) = self.sets.list.iter().find(|s| s.name == name) else { return };
-                let done = s.file().and_then(|w| fs::read(w).ok()).and_then(|wall| fs::write(&file, s.pack(&wall)).ok());
+                let done = s.file().and_then(|w| fs::read(w).ok()).and_then(|wall| put(Path::new(&file), &s.pack(&wall)).ok());
                 self.sets.said = if done.is_some() { "Saved. Notes, photos, places and apps are not in it.".into() } else { "It could not be saved there.".into() };
                 self.panel.stale = true;
             }
@@ -249,8 +261,11 @@ impl App {
         // The one from before stays at hand.
         if !Path::new(&before).starts_with(&mine) && !Path::new(&before).starts_with(State::old()) && !Path::new(&before).starts_with(folder()) && before != file {
             if let Ok(bytes) = fs::read(&before) {
-                if let Some(old) = own(YOURS) { let _ = fs::remove_file(old); }
-                let _ = put(&mine.join(format!("yours.{}", kind_of(&bytes))), &bytes);
+                // The older one goes only when the new one is safe.
+                let new = mine.join(format!("yours.{}", kind_of(&bytes)));
+                if put(&new, &bytes).is_ok() {
+                    for old in fs::read_dir(&mine).into_iter().flatten().flatten().map(|f| f.path()) { if old != new && old.file_stem().is_some_and(|s| s == "yours") { let _ = fs::remove_file(old); } }
+                }
                 self.sets.pictures.remove(&format!("wall:{YOURS}"));
             }
         }
@@ -306,7 +321,7 @@ impl App {
     }
 
     /// Everything as it is now, under a name.
-    fn as_setup(&self, name: &str) -> Setup { Setup { name: name.into(), look: self.st.look.clone(), bar: self.st.bar.clone(), menu: self.st.menu.clone(), isle: Some(crate::store::Isle { files: Vec::new(), ..self.st.isle.clone() }), widgets: self.st.widgets.clone(), wall: None, own: None } }
+    fn as_setup(&self, name: &str) -> Setup { Setup { name: name.into(), look: self.st.look.clone(), bar: self.st.bar.clone(), menu: self.st.menu.clone(), isle: Some(crate::store::Isle { files: Vec::new(), ..self.st.isle.clone() }), widgets: self.st.widgets.clone(), film: Some(self.st.film.clone()), wall: None, own: None } }
 
     pub fn sets_keep(&mut self, name: &str) {
         let mut s = self.as_setup(name);
@@ -326,7 +341,7 @@ impl App {
     /// Changes everything to a setup. What was there before can always be brought back.
     pub fn sets_use(&mut self) {
         let Some(new) = self.sets.list.get(self.sets.at).cloned() else { return };
-        let file = new.file();
+        let (file, film) = (new.file(), self.film_of(&new));
         // What was written since then in the setup in use goes along with it.
         if self.st.setup != new.name {
             if let Some(mut old) = self.sets.list.iter().find(|s| s.name == self.st.setup && s.own.is_none()).cloned() {
@@ -352,6 +367,7 @@ impl App {
         self.bar.arranged();
         if self.st.snap { self.tidy() }
         if let Some(file) = file { self.set_wall(file.display().to_string()) }
+        if let Some(film) = film { self.moving.said.clear(); self.st.film = film }
         let name = new.name;
         self.sets_read();
         self.sets_show(if name == BEFORE { BEFORE } else { &name });
@@ -364,7 +380,7 @@ impl App {
         let make = |name: &str, own: &'static str, look: Look, bar: Bar, places: &[Plan], f: fn(&mut Widget)| {
             let mut widgets = self.arrange(places);
             for w in &mut widgets { f(w) }
-            Setup { name: name.into(), look, bar: bar.checked(), menu: Menu::default(), isle: None, widgets, wall: None, own: Some(own) }
+            Setup { name: name.into(), look, bar: bar.checked(), menu: Menu::default(), isle: None, widgets, film: None, wall: None, own: Some(own) }
         };
         // Only the first one has the colour of Yugen, the others take theirs from the picture.
         let look = Look { accent: None, ..Look::default() };
@@ -384,15 +400,29 @@ impl App {
         ]
     }
 
+    /// The live wallpaper of a setup, if it has one that is still there. The setup in use has the one that plays now.
+    fn film_of(&self, s: &Setup) -> Option<String> {
+        s.film.clone().or_else(|| (self.st.setup == s.name && s.own.is_none()).then(|| self.st.film.clone())).filter(|f| crate::glow::of(f).is_some() || !f.is_empty() && Path::new(f).exists())
+    }
+
     /// Asks for the picture of the setup that is looked at.
     pub fn sets_picture(&mut self) -> Option<String> {
         let s = self.sets.list.get(self.sets.at)?;
         let key = format!("set:{}", s.name);
         if !self.sets.pictures.contains_key(&key) {
             self.sets.pictures.insert(key.clone(), None);
-            let (file, look, at, size) = (s.file()?.display().to_string(), s.look.clone(), self.sets.at, self.small());
+            let (file, look, at, size, film) = (s.file()?.display().to_string(), s.look.clone(), self.sets.at, self.small(), self.film_of(s));
             let clear = look.glass == Glass::Liquid || s.widgets.iter().any(|w| w.glass == 1);
             let clear_look = if clear { look } else { Look { glass: Glass::Frosted, ..look } };
+            // One that moves is shown by a picture of it.
+            if let Some(film) = film {
+                index::shell(move || {
+                    let still = match crate::glow::of(&film) { Some(n) => wall::load(wall::From::Bytes(crate::glow::SCENES[n].2), 960), None => index::picture(&film, 960, SIIGBF_RESIZETOFIT | SIIGBF_THUMBNAILONLY) };
+                    let made = still.or_else(|_| wall::load(wall::From::File(&file), 960)).ok();
+                    send(Mail::Preview(at, made.map(|p| wall::filled(&p, size.area.right, size.area.bottom, &clear_look))));
+                });
+                return Some(key);
+            }
             aside(move || {
                 let raw = wall::picture(&file, size.area.right, size.area.bottom, &clear_look);
                 let plain = wall::load(wall::From::File(&file), 960).ok();
@@ -413,11 +443,17 @@ impl App {
     /// Draws a setup as it would look on this screen.
     pub fn preview(&mut self, at: usize, made: Option<(wall::Raw, Picture)>) {
         let (Some(s), Some((raw, plain))) = (self.sets.list.get(at).cloned().map(Setup::checked_ids), made) else { return };
-        let small = self.small();
+        let mut small = self.small();
+        // The widgets keep clear of the bar where that setup has it.
+        if s.bar.edge != self.st.bar.edge && !s.bar.hides {
+            let (a, deep) = (small.area, ((s.bar.high + s.bar.lift) * small.scale) as i32);
+            small.work = a;
+            match s.bar.edge { Edge::Bottom => small.work.bottom -= deep, Edge::Top => small.work.top += deep, Edge::Left => small.work.left += deep, Edge::Right => small.work.right -= deep }
+        }
         let Ok(scene) = wall::Scene::new(&self.gpu, &raw, s.look.clone()) else { return };
         let Ok(plain) = self.gpu.bitmap(plain.0, plain.1, &plain.2) else { return };
         let font = self.gpu.write_in(&s.look.font);
-        let App { gpu, st, desk, bar, weather, song, pulse, status, screens, .. } = self;
+        let App { gpu, st, desk, bar, weather, song, eased, status, screens, .. } = self;
         let (w, h, k) = (small.area.right, small.area.bottom, small.scale);
         let (less, places) = crate::desk::on_screen(&s.widgets, &small, screens, st.snap);
         let picture = gpu.still(w as u32, h as u32, k, &scene, |p| {
@@ -428,22 +464,37 @@ impl App {
                 let shape = Widget { w: r.w / k / less, h: r.h / k / less, ..w.clone() };
                 let fx = Fx {
                     level: 0.6, poured: None, rise: 1.0, ticked: &[], weather: w.place.as_ref().and_then(|p| weather.iter().find(|f| f.place == *p)).or(weather.first()),
-                    round: 0.0, month: 0, photo: desk.photo_of(&w.picture), song: song.as_ref(), cover: desk.cover.as_ref(), pulse: *pulse, battery: status.battery, icons: &desk.icons, bare: false,
+                    round: 0.0, month: 0, photo: desk.photo_of(&w.picture), song: song.as_ref(), cover: desk.cover.as_ref(), words: None, pulse: eased.now, battery: status.battery, icons: &desk.icons, bare: false,
                 };
                 p.shrunk(r.x / k, r.y / k, less, |p| { faces::whole(p, &shape, st, fx, None, None); });
             }
             // The bar in short: where it lies, how large it is and what stands at its ends.
             let b = &s.bar;
-            let long = (all.w * b.long).min(all.w - 32.0);
-            let pill = rect((all.w - long) / 2.0, all.h - b.high - b.lift, long, b.high);
-            p.glass(pill, b.high / 2.0, Behind::Clear, NONE);
-            let line = pill.y + b.high / 2.0;
+            // In its own measures it always lies along the lower edge.
+            let side = b.edge.side();
+            let (far, deep) = if side { (all.h, all.w) } else { (all.w, all.h) };
+            let long = (far * b.long).min(far - 32.0);
+            let lies = rect((far - long) / 2.0, deep - b.high - b.lift, long, b.high);
+            let out = |r: Rect| b.edge.out(r, deep);
+            p.glass(out(lies), b.high / 2.0, Behind::Clear, NONE);
+            let line = lies.y + b.high / 2.0;
             let icons = bar.glyphs();
-            let from = pill.middle().0 - icons.len() as f32 * b.slot / 2.0;
-            for (i, icon) in icons.iter().enumerate() { p.glyph(icon, rect(from + b.slot * i as f32 + (b.slot - b.icon) / 2.0, line - b.icon / 2.0, b.icon, b.icon)) }
-            p.icon(signs::DRAWER, pill.x + b.high * 0.28, line - 12.0, 24.0, white(1.0));
+            let room = icons.len() as f32 * b.slot;
+            // The apps stand with the parts they stand with.
+            let from = if b.parts[0].contains(&Part::Apps) { lies.x + b.high } else if b.parts[2].contains(&Part::Apps) { lies.right() - 150.0 - room } else { lies.middle().0 - room / 2.0 };
+            let place = |x: f32, size: f32| { let (x, y) = out(rect(x - size / 2.0, line - size / 2.0, size, size)).middle(); rect(x - size / 2.0, y - size / 2.0, size, size) };
+            for (i, icon) in icons.iter().enumerate() { p.glyph(icon, place(from + b.slot * (i as f32 + 0.5), b.icon)) }
+            let start = place(lies.x + b.high * 0.28 + 12.0, 24.0);
+            p.icon(signs::DRAWER, start.x, start.y, 24.0, white(1.0));
             let time = day::local();
-            p.text(&format!("{}:{:02}", day::hour(time.wHour, crate::store::whole_day()), time.wMinute), pill.right() - 130.0, line - LABEL.high() / 2.0, 106.0, LABEL, white(1.0), Side::Right, 1);
+            let (hour, minute) = (day::hour(time.wHour, crate::store::whole_day()), format!("{:02}", time.wMinute));
+            if side {
+                let at = place(lies.right() - b.high * 0.28 - 20.0, 40.0);
+                for (n, t) in [hour, minute].iter().enumerate() { p.text(t, at.x - 10.0, at.y + 1.0 + LABEL.high() * n as f32, at.w + 20.0, LABEL, white(1.0), Side::Middle, 1); }
+            } else {
+                let at = out(rect(lies.right() - 130.0, line - LABEL.high() / 2.0, 106.0, LABEL.high()));
+                p.text(&format!("{hour}:{minute}"), at.x, at.y, at.w, LABEL, white(1.0), Side::Right, 1);
+            }
         });
         self.gpu.write_in(&font);
         self.sets.pictures.insert(format!("set:{}", s.name), picture.ok());

@@ -2,9 +2,15 @@
 //! so nothing is asked until the user wants it.
 
 use crate::weather::{encode, get};
-use crate::{aside, send, App, Mail};
+use crate::geo::{rect, Rect};
+use crate::gpu::*;
+use crate::media::{self, Ask, Song};
+use crate::motion::Spring;
+use crate::panel::Page;
+use crate::store::{Kind, Part, Widget};
+use crate::ui::{act, Ui};
+use crate::{aside, send, signs, App, Mail};
 use serde::Deserialize;
-use crate::ui::act;
 
 /// Who is asked. The first stands for all of them, one after the other.
 pub const NAMES: [&str; 3] = ["Any", "LRCLIB", "NetEase"];
@@ -29,20 +35,80 @@ impl Lyrics {
     pub fn line(&self, at: i64) -> Option<usize> { self.lines.partition_point(|l| l.0 <= at).checked_sub(1) }
 }
 
+/// Where the words stand in one place that shows them, and how far they have come into it.
+pub struct Stand { pub line: Spring, pub how: Spring }
+
+impl Stand {
+    pub fn new() -> Stand { Stand { line: Spring::new(0.0, (0.9, 120.0)), how: Spring::new(0.0, (0.88, 190.0)) } }
+
+    /// Sends them to the line that is sung now. Without anything to see they go there at once. Gives back whether there are words.
+    pub fn follow(&mut self, lyrics: &Lyrics, song: Option<&Song>, seen: bool) -> bool {
+        let there = song.is_some() && !lyrics.lines.is_empty();
+        let row = song.and_then(|s| lyrics.line(s.at() + EARLY)).map_or(-0.6, |n| n as f32);
+        if there && self.line.goal != row { if !seen || self.how.goal == 0.0 || (self.line.goal - row).abs() > 4.0 { self.line.jump(row) } else { self.line.goal = row } }
+        self.how.goal = there as i32 as f32;
+        if !seen { self.how.jump(self.how.goal) }
+        there
+    }
+
+    pub fn step(&mut self, seconds: f32) -> bool { self.line.step(seconds) | self.how.step(seconds) }
+}
+
+/// The words of the song in a place. The line of the moment stands in the middle, the others get fainter away from it.
+pub fn sheet(ui: &mut Ui, area: Rect, lyrics: &Lyrics, at: f32, size: f32, side: Side, seeks: bool) {
+    let mid = area.middle().1;
+    let style = Style(size, 700.0, -0.012, 1.24);
+    let (x, w, rest) = (area.x, area.w, size * 1.24);
+    let gap = size * 0.62;
+    let last = lyrics.lines.len() as i32 - 1;
+    let tall = |n: i32| gap + if n < 0 || n > last { rest } else { let t = &lyrics.lines[n as usize].1; if t.is_empty() { rest } else { ui.p.gpu.measure(t, style, w, 3).1 } };
+    // Lines differ in height, so the way from one middle to the next does too.
+    let near = at.floor() as i32;
+    let part = at - near as f32;
+    let step = |n: i32| (tall(n) + tall(n + 1)) / 2.0;
+    let reach = (area.h / 2.0 / (rest + gap)).ceil() as i32 + 1;
+    let mut spots = vec![(near, mid - part * step(near))];
+    for n in near + 1..=near + reach { let y = spots.last().unwrap().1 + step(n - 1); spots.push((n, y)) }
+    let mut y = spots[0].1;
+    for n in (near - reach + 1..near).rev() { y -= step(n); spots.push((n, y)) }
+    let highs: Vec<f32> = spots.iter().map(|s| tall(s.0) - gap).collect();
+    for ((n, y), high) in spots.into_iter().zip(highs) {
+        let much = (1.0 - (n as f32 - at).abs()).clamp(0.0, 1.0);
+        // It is gone before its farther edge comes to that of the place, so no line is ever cut off.
+        let off = (y - mid).abs();
+        let left = ((area.h / 2.0 + 2.0 - off - high / 2.0) / (rest * 0.9)).clamp(0.0, 1.0);
+        let light = ((1.0 - off / (area.h / 2.0)).clamp(0.0, 1.0) * left).max(much);
+        if n < 0 || n > last || light < 0.02 { continue }
+        let (time, text) = &lyrics.lines[n as usize];
+        let place = rect(x, y - high / 2.0, w, high);
+        let c = white(light * (0.5 + 0.5 * much));
+        let time = *time;
+        // It grows from where its words begin.
+        let from = if side == Side::Middle { place } else { rect(x, place.y, 0.0, high) };
+        let note = size * 1.05;
+        let draw = |p: &mut Painter| p.zoomed(from, 0.9 + 0.1 * much, |p| if text.is_empty() { p.icon(signs::MUSIC, if side == Side::Middle { area.middle().0 - note / 2.0 } else { x }, y - note / 2.0, note, c) } else { p.text(text, x, place.y, w, style, c, side, 3); });
+        if seeks { ui.button(place.inset(-3.0), 12.0, act(move |_| media::ask(Ask::Seek(time.max(0)))), draw) } else { draw(ui.p) }
+    }
+}
+
+/// Whether a widget has room for the words: from two by two on.
+pub fn fits(w: &Widget) -> bool { w.kind == Kind::Music && w.lyrics && w.w >= 140.0 && w.h >= 140.0 }
+
 /// A line is shown a little early, so it can be read when it is sung.
 pub const EARLY: i64 = 220;
 
 impl App {
     /// Asks for the words of another song, and says how long the line that is shown now stays.
     pub fn sing(&mut self) -> Option<std::time::Duration> {
-        let song = self.song.as_ref().filter(|_| self.st.lyrics.on && self.st.isle.on)?;
+        let desk = self.st.widgets.iter().any(fits);
+        let song = self.song.as_ref().filter(|_| self.st.lyrics.on && (desk || self.st.isle.on || self.st.bar.on && self.st.bar.has(Part::Music)))?;
         let key = (song.title.clone(), song.artist.clone(), self.st.lyrics.from);
         if self.lyrics.key != key {
             self.lyrics.key = key.clone();
             let l = &mut self.lyrics;
             l.lines = l.kept.iter().find(|k| k.0 == key).map(|k| k.1.clone()).unwrap_or_default();
             l.asks = !l.kept.iter().any(|k| k.0 == key);
-            self.isle.stale = true;
+            self.sheets_stale();
             // Players say how long a song is a little after its name.
             if self.lyrics.asks { self.after(700, act(move |a| if a.lyrics.key == key {
                 let (key, long) = (key.clone(), a.song.as_ref().map_or(0, |s| s.time.long));
@@ -51,7 +117,7 @@ impl App {
         }
         let at = self.song.as_ref().filter(|s| s.playing && s.time.long > 0)?.at() + EARLY;
         let now = self.lyrics.line(at);
-        if self.lyrics.now != now { self.lyrics.now = now; self.isle.stale = true }
+        if self.lyrics.now != now { self.lyrics.now = now; self.sheets_stale() }
         let next = self.lyrics.lines.get(now.map_or(0, |l| l + 1))?.0;
         Some(std::time::Duration::from_millis((next - at).max(1) as u64 + 1))
     }
@@ -62,7 +128,22 @@ impl App {
         if l.key == key { (l.lines, l.asks) = (lines.clone(), false) }
         l.kept.push((key, lines));
         if l.kept.len() > 30 { l.kept.remove(0); }
-        self.isle.stale = true;
+        self.sheets_stale();
+    }
+
+    /// Everything that shows the words is drawn again.
+    pub fn sheets_stale(&mut self) {
+        self.isle.stale |= self.isle.open || self.st.lyrics.small;
+        self.panel.stale |= self.panel.shown() == Some(Page::Music);
+        self.desk.stale_ones(&self.st, fits);
+    }
+
+    /// The words are switched on or off.
+    pub fn lyrics_turn(&mut self) {
+        self.st.lyrics.on = !self.st.lyrics.on;
+        self.lyrics.now = None;
+        self.sheets_stale();
+        (self.isle.stale, self.panel.stale) = (true, true);
     }
 }
 

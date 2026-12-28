@@ -14,7 +14,9 @@
 
 <img src="pictures/widgets.jpg" alt="A clock, a calendar, a morning routine, a note, system meters, music, weather, water and a timer in glass on a red wallpaper">
 
-Clock and focus, to-do list, weather, timer, water, calendar, routine, notes, music, system, photo, countdown and more. Hold one to move it, drag its corner to resize it. Each one has its own options.
+Clock and focus, to-do list, weather, timer, water, calendar, routine, notes, music, system, photo, countdown and more. Drag one out of the list onto the desktop, or into the bar. Hold one to move it, drag its corner to resize it. Each one has its own options.
+
+A right click on the desktop opens Yugen's menu, with sorting, new folder, display settings and the rest of what Windows has there. **More options** opens the menu of Windows itself.
 
 ## A bar where you want it
 
@@ -32,7 +34,7 @@ The Windows key opens the Start menu: pinned apps, folders, the ones you use mos
 
 <img src="pictures/island.jpg" alt="Three pages of the island: music, clipboard, and time with weather">
 
-Music, a timer, volume, brightness and charging at the top of the screen. It also keeps files you drop on it and everything you copy. What you copy stays in memory; only what you pin is saved.
+Music with lyrics, a timer, volume, brightness and charging at the top of the screen. You choose the page it opens on. It also keeps files you drop on it and everything you copy. What you copy stays in memory; only what you pin is saved.
 
 ## Glass that shows what is behind it
 
@@ -44,7 +46,7 @@ Music, a timer, volume, brightness and charging at the top of the screen. It als
 
 <img src="pictures/wallpapers.jpg" alt="The fourteen wallpapers: Ribbon, Silk, Verde, Petal, Drift, Strand, Dusk, Ember, Bloom, Tide, Lagoon, Dune, Pearl and Graphite">
 
-Fourteen pictures come with Yugen, and twelve moving ones from [Afterglow](https://sharknado55.github.io/afterglow/). Or use your own video, or the one from Lively Wallpaper. Everything stands still while a game runs.
+Fourteen pictures come with Yugen, and twelve moving ones from [Afterglow](https://sharknado55.github.io/afterglow/). Or use your own video, or the one from Lively Wallpaper. Everything stands still while a game runs, and behind a maximized window if you like.
 
 ## Make it yours
 

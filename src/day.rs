@@ -91,6 +91,11 @@ pub fn left(ms: i64) -> String {
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
+/// A length of time in words.
+pub fn span(minutes: u16) -> String {
+    match (minutes / 60, minutes % 60) { (0, m) => format!("{m} min"), (h, 0) => format!("{h} h"), (h, m) => format!("{h} h {m} min") }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

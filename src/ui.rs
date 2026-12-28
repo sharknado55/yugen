@@ -88,8 +88,8 @@ impl Ui<'_, '_> {
         self.p.text(name, x + 30.0, y + 10.0 - LABEL.high() / 2.0, w - 30.0, LABEL, white(1.0), Side::Left, 1);
     }
 
-    /// Several names in a well, with a drop of glass on the chosen one.
-    pub fn choice(&mut self, area: Rect, names: &[&str], flow: &Flow, chosen: usize, acts: Vec<Act>) {
+    /// Several names in a well, with a drop of glass on the chosen one. [there] is how much of the drop there is, from 0 to 1.
+    pub fn choice(&mut self, area: Rect, names: &[&str], flow: &Flow, there: f32, chosen: usize, acts: Vec<Act>) {
         let r = area.h / 2.0;
         self.p.fill(area, r, WELL);
         let inner = area.inset(4.0);
@@ -97,7 +97,9 @@ impl Ui<'_, '_> {
         let (from, to) = (flow.from() * slot, (flow.to() + 1.0) * slot);
         let tall = thin(inner.h, to - from, slot);
         let drop = rect(inner.x + from, inner.y + (inner.h - tall) / 2.0, to - from, tall);
-        self.p.glass(drop, tall / 2.0, Behind::Frost, white(0.26));
+        let there = there.clamp(0.0, 1.0);
+        let drop = rect(drop.middle().0 - drop.w * there / 2.0, drop.middle().1 - tall * there / 2.0, drop.w * there, tall * there);
+        if there > 0.04 { self.p.glass(drop, drop.h / 2.0, Behind::Frost, white(0.26 * there)) }
         for (i, (name, act)) in names.iter().zip(acts).enumerate() {
             let place = rect(inner.x + slot * i as f32, inner.y, slot, inner.h);
             let style = if self.p.gpu.measure(name, LABEL, 999.0, 1).0 > slot - 12.0 { LABEL.size(13.0) } else { LABEL };

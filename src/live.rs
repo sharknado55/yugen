@@ -198,6 +198,8 @@ struct Show {
     due: Instant,
     /// The picture that is shown once it is due.
     ahead: Option<IMFSample>,
+    /// What is drawn on before it is shown.
+    back: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
     _exact: Exact,
 }
 
@@ -266,7 +268,7 @@ impl Show {
                 sharp, between, glass, handles,
                 whole: whole.unwrap(), lay: lay.unwrap(), small: small.unwrap(), soft: soft.unwrap(), numbers: numbers.unwrap(), read: read.unwrap(),
                 _shown: (board, target, visual), chain, shape, turn: 0, tiny, waiting: false, count: 0,
-                told: Instant::now() - EACH, start: None, due: Instant::now(), ahead: None, film, context, device, _exact: Exact::new(),
+                told: Instant::now() - EACH, start: None, due: Instant::now(), ahead: None, back: None, film, context, device, _exact: Exact::new(),
             })
         }
     }
@@ -344,6 +346,7 @@ impl Show {
                     // Between different formats nothing would be copied, and nobody would say so.
                     let mut about = D3D11_TEXTURE2D_DESC::default();
                     texture.GetDesc(&mut about);
+                    if self.now.is_none() { crate::trace(|| format!("the decoder has {} pictures of {}x{}", about.ArraySize, about.Width, about.Height)) }
                     let to = self.room(about.Format)?;
                     let part = D3D11_BOX { left: 0, top: 0, front: 0, right: w.min(about.Width), bottom: h.min(about.Height), back: 1 };
                     self.context.CopySubresourceRegion(&to, 0, 0, 0, 0, &texture, b.GetSubresourceIndex()?, Some(&part));
@@ -370,16 +373,20 @@ impl Show {
             let c = &self.context;
             let glass = self.told.elapsed() >= EACH && !BUSY.load(Relaxed) && (self.film.glass != Shows::Nothing || self.count < 3);
             let turn = self.turn ^ 1;
-            let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+            // The first one is always the one that is drawn on next, so it is only asked for once.
+            if self.back.is_none() {
+                let (back, mut view): (ID3D11Texture2D, _) = (self.chain.GetBuffer(0)?, None);
+                self.device.CreateRenderTargetView(&back, None, Some(&mut view))?;
+                self.back = view.map(|v| (back, v));
+            }
+            let (back, view) = self.back.as_ref().unwrap();
             // It is laid out once, and copied from there.
             let sharp = match &self.sharp { Some(s) => s, None => &self.glass[turn] };
             if glass && part(&self.film) == 1 {
                 self.lay_out(&sharp.target, 1);
-                c.CopyResource(&back, &sharp.texture);
+                c.CopyResource(back, &sharp.texture);
             } else {
-                let mut view = None;
-                self.device.CreateRenderTargetView(&back, None, Some(&mut view))?;
-                self.lay_out(view.as_ref().unwrap(), 1);
+                self.lay_out(view, 1);
                 if glass { self.lay_out(&sharp.target, part(&self.film)) }
             }
             self.chain.Present(if let From::Glow(_, _, lasts) = self.from { lasts } else { 0 }, DXGI_PRESENT(0)).ok()?;
@@ -483,7 +490,7 @@ impl Show {
 impl Drop for Show {
     fn drop(&mut self) {
         unsafe {
-            (self.ahead, self.now) = (None, None);
+            (self.ahead, self.now, self.back) = (None, None, None);
             let _ = self._shown.2.SetContent(None);
             let _ = self._shown.0.Commit();
             self.context.ClearState();

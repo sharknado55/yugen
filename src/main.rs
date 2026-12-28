@@ -34,7 +34,9 @@ mod more;
 mod motion;
 mod panel;
 mod player;
+mod land;
 mod pulse;
+mod wheel;
 mod sets;
 mod setup;
 mod shelf;
@@ -151,6 +153,13 @@ pub enum Mail {
     Lyrics(String, String, u8, lyrics::Lines),
     /// Something plays again after it was quiet.
     Heard,
+    /// How busy the graphics card is, in percent.
+    Graphics(u8),
+    /// The right button was clicked on an empty place of the desktop. The second one is sure of that.
+    Land(i32, i32),
+    Yard(i32, i32),
+    /// How the icons on the desktop lie there.
+    Icons(Option<land::Look>),
     /// Headphones or speakers were connected, and how full their battery is.
     Ears(String, Option<u8>, bool),
     /// What a file on the shelf looks like.
@@ -257,8 +266,18 @@ pub struct App {
     pub song: Option<media::Song>,
     pub tune: player::Tune,
     pub pulse: pulse::Pulse,
+    /// How the icons on the desktop of Windows lie there, once somebody asked.
+    pub land: Option<land::Look>,
+    /// What was dragged out of a page.
+    pub carries: Option<desk::Load>,
+    /// Files were copied, so the menu of the desktop can paste them.
+    pub pastes: bool,
+    /// The same as the widgets show it.
+    pub eased: pulse::Ease,
+    /// How busy the graphics card is, and whether somebody just looks.
+    graphics: (u8, bool),
     /// The time the processor was idle and busy until the last look, and when that was.
-    pulsed: ((u64, u64), Instant),
+    pulsed: (pulse::Before, Instant),
     /// Whether somebody listens for songs already.
     listens: bool,
     /// What was tried out in the welcome: the search and the Start menu.
@@ -447,7 +466,7 @@ impl App {
             Event::Active(Who::Find, false) => self.close_find(),
             Event::Active(..) => {}
             Event::Lost(who) if who.bar() => if who == self.bar.who { self.bar_lost() },
-            Event::Lost(_) => self.desk_lost(),
+            Event::Lost(_) => { self.carry_lost(); self.desk_lost() }
             Event::Search => self.toggle_find(),
             Event::Tray(what) => match what {
                 WM_LBUTTONUP | WM_CONTEXTMENU | WM_RBUTTONUP => {
@@ -539,6 +558,10 @@ impl App {
             Mail::Live(news) => self.film_news(news),
             Mail::Behind(who, raw) => self.saw(who, raw),
             Mail::Dark(on) => self.moving.dark = on,
+            Mail::Land(x, y) => self.land_clicked(x, y),
+            Mail::Yard(x, y) => self.land_menu(x, y),
+            Mail::Icons(look) => { self.land = look; self.panel.stale = true }
+            Mail::Graphics(much) => self.graphics = (much, false),
             Mail::Weather(place, forecast) => {
                 let good = forecast.is_some();
                 // After an error it waits two minutes.
@@ -713,12 +736,16 @@ impl App {
         if !chip && !self.shows(store::Kind::System) || self.filled() { return None }
         let passed = self.pulsed.1.elapsed();
         if passed < EACH { return Some(EACH - passed) }
-        let first = self.pulsed.0 .1 == 0;
-        let now = pulse::look(&mut self.pulsed.0);
+        let first = self.pulsed.0.first();
+        // Only what somebody wants to see is measured.
+        let wants = |f: fn(&store::Widget) -> bool| self.st.widgets.iter().any(|w| w.kind == store::Kind::System && f(w));
+        let (gpu, net) = (wants(|w| w.gpu), wants(|w| w.down || w.up));
+        if gpu && !self.graphics.1 { self.graphics.1 = true; aside(|| send(Mail::Graphics(pulse::graphics()))) }
+        let now = pulse::look(&mut self.pulsed.0, if gpu { self.graphics.0 } else { 0 }, net);
         self.pulsed.1 = Instant::now();
         if now != self.pulse {
             self.pulse = now;
-            self.desk.stale_ones(&self.st, |w| w.kind == store::Kind::System);
+            self.eased.go(now);
             self.bar.stale |= chip;
             self.isle.stale |= chip;
         }
@@ -771,6 +798,7 @@ impl App {
                 self.panel.stale = true;
             }
             if self.quit { break }
+            self.hear_land();
             self.roll();
             let passed = last.elapsed().as_secs_f32();
             // After a hold-up it goes on where it was, instead of jumping ahead.
@@ -782,9 +810,9 @@ impl App {
             // After the others, because they say where it is.
             let moving = moving | self.wave_frame(passed);
             self.watch();
-            self.gpu.commit();
+            let shown = self.gpu.commit();
             let work = drawn.elapsed();
-            if self.gpu.lost() && self.rebuild().is_err() { std::thread::sleep(Duration::from_millis(500)) }
+            if shown && self.gpu.lost() && self.rebuild().is_err() { std::thread::sleep(Duration::from_millis(500)) }
             if moving {
                 if beat == 0.0 { beat = self::beat() }
                 self.gpu.wait();
@@ -792,14 +820,15 @@ impl App {
                 continue;
             }
             beat = 0.0;
-            let due = Instant::now() + wait.min(Duration::from_secs(60)) + Duration::from_millis(1);
+            let wait = self.eased.next().map_or(wait, |s| wait.min(Duration::from_secs_f32(s)));
+            let due = Instant::now() + wait.min(self.gpu.calm()).min(Duration::from_secs(60)) + Duration::from_millis(1);
             loop {
                 let left = due.saturating_duration_since(Instant::now());
                 unsafe { MsgWaitForMultipleObjectsEx(None, left.as_millis() as u32 + 1, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
                 // Windows also tells of each step of the pointer. When nothing came of it, there is nothing to do.
                 let mut msg = MSG::default();
                 let news = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) }.as_bool() || EVENTS.with_borrow(|e| !e.is_empty());
-                if news || Instant::now() >= due { break }
+                if news || Instant::now() >= due { trace(|| format!("awake: {}", if news { msg.message } else { 0 })); break }
             }
             last = Instant::now() - Duration::from_millis(16);
         }
@@ -985,7 +1014,7 @@ unsafe extern "system" fn front(_: HWINEVENTHOOK, what: u32, window: HWND, objec
         EVENT_OBJECT_SHOW => if tasks::is_tray(window.0 as isize) { note(Event::TrayShown) },
         // That is how other programs put their wallpaper into the desktop.
         EVENT_OBJECT_PARENTCHANGE => if matches!(tasks::class(GetAncestor(window, GA_ROOT)).as_str(), "WorkerW" | "Progman") { note(Event::Guest) },
-        _ => if GetAncestor(window, GA_ROOT) == window { EVENTS.with_borrow_mut(|e| if !matches!(e.back(), Some(Event::Moved)) { e.push_back(Event::Moved) }) },
+        _ => if GetAncestor(window, GA_ROOT) == window && tasks::moved(window) { EVENTS.with_borrow_mut(|e| if !matches!(e.back(), Some(Event::Moved)) { e.push_back(Event::Moved) }) },
     }
 }
 
@@ -1070,7 +1099,12 @@ fn main() -> Result<()> {
             song: None,
             tune: player::Tune::new(),
             pulse: Default::default(),
-            pulsed: ((0, 0), Instant::now() - Duration::from_secs(2)),
+            land: None,
+            carries: None,
+            pastes: false,
+            eased: Default::default(),
+            graphics: (0, false),
+            pulsed: (Default::default(), Instant::now() - Duration::from_secs(2)),
             listens: false,
             tried: [false; 2],
             lost: found == store::Found::Lost,
@@ -1118,7 +1152,8 @@ fn main() -> Result<()> {
         if pretended().is_empty() { for what in [&GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, &GUID_CONSOLE_DISPLAY_STATE] { let _ = RegisterPowerSettingNotification(HANDLE(desk.0), what, DEVICE_NOTIFY_WINDOW_HANDLE); } }
         (app.start.round, app.bar.peek.round) = (app.st.look.round, app.st.look.round);
         shelf::listen(app.isle.window);
-        app.isle.things = clips::begin(&app.st.clips, &app.st.isle.files);
+        app.isle.things = clips::begin(&app.st.clips, &app.st.isle.files, found == store::Found::Fine);
+        if found != store::Found::Fine { app.isle_keep() }
         let [peek, shots] = app.bar.peek.windows();
         for (window, who) in [(app.bar.window, Who::Bar), (app.homes[0], Who::Bar2), (app.homes[1], Who::Bar3), (app.homes[2], Who::Bar4), (peek, Who::Peek), (shots, Who::Shots)] { shelf::notice(window, who) }
         mixer::ask(mixer::Ask::Listen);

@@ -4,6 +4,10 @@ use crate::drop::{Drop, Stage};
 use crate::field::Field;
 use crate::geo::{rect, Rect};
 use crate::gpu::*;
+use crate::land::{self, Do};
+use crate::desk::Load;
+use crate::lyrics::Stand;
+use crate::wheel::{self, Reel, Wheel};
 use crate::motion::*;
 use crate::signs;
 use crate::slider::{self, Glider, Track};
@@ -26,6 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub enum Page {
     /// What a click with the right button opens, on a widget or on the icon beside the clock.
     Menu(Option<u32>),
+    /// The same on an empty place of the desktop, and how the icons lie there.
+    Land,
+    Icons,
     Add,
     /// Shown once, step by step, because everything else lies behind the open windows.
     Hello(u8),
@@ -77,6 +84,8 @@ pub enum Page {
 }
 
 /// The steps of the welcome, and the one that asks for a city.
+/// Half of the player, from where it is opened to its middle.
+pub const PLAYER: f32 = 196.0;
 const STEPS: u8 = 7;
 const CITY: u8 = 5;
 
@@ -96,6 +105,8 @@ enum Item {
     /// A choice between things that are easier to recognize than to read about.
     Looks { name: &'static str, kind: Kinds, names: Vec<&'static str>, chosen: usize, go: Vec<Act> },
     Player,
+    /// A thin line between the parts of a menu.
+    Line,
     /// Room for something that is not drawn here.
     Space(f32),
     /// What it means can be clicked, and an arrow may lead further.
@@ -128,6 +139,8 @@ enum Item {
     /// Room for several lines of text.
     Area { slot: usize, hint: &'static str },
     Step { name: &'static str, value: String, less: Act, more: Act },
+    /// Wheels beside each other.
+    Reels(Vec<Reel>, wheel::Set),
     Field { slot: usize, hint: &'static str },
     Buttons(Vec<(&'static str, bool, Act)>),
 }
@@ -150,6 +163,9 @@ const ALSO: [(&str, &str); 14] = [
 
 /// Whether a page belongs to the settings, which keep their size from page to page.
 fn large(page: Page) -> bool { page == Page::Font || SHELF.iter().any(|s| s.0 == page) }
+
+/// Stands at the end of a row that leads further.
+const ON: &str = ">";
 
 /// So many seconds pass until a new page has all come.
 const COMES: f32 = 1.05;
@@ -225,10 +241,23 @@ pub struct Panel {
     slide: Option<(usize, Rect, Slide)>,
     /// Their knobs, by their place on the page.
     gliders: HashMap<usize, Glider>,
+    /// The tiles by their zones, and where the button went down, in pixels of the screen.
+    tiles: Vec<(usize, &'static str)>,
+    grabbed: (f32, f32),
+    /// The wheels by their item and place there, where they are, and which one is held.
+    wheels: HashMap<(usize, usize), Wheel>,
+    turns: Vec<wheel::Place>,
+    turned: Option<wheel::Place>,
+    /// A finger is on one of them, so the page stays where it is.
+    pub spins: bool,
+    /// What is left of the steps of the wheel of the mouse.
+    rolled: f32,
     /// How round it is, from the look.
     round: f32,
     /// The glass in use is the clear one.
     pub clear: bool,
+    /// The key of the picture of the wallpaper there is now, if it is one of those on its page.
+    paper: String,
     /// The names of fonts or wallpapers, read when their page opens.
     pub names: Vec<String>,
     hover: Option<usize>,
@@ -236,6 +265,8 @@ pub struct Panel {
     pressed: Spring,
     focus: Option<usize>,
     flows: HashMap<usize, Flow>,
+    /// How much of the drop of a choice is there. None is, while what is set is not one of its names.
+    drops: HashMap<usize, Spring>,
     scroll: Spring,
     /// Where the pointer is, in dp.
     mouse: (f32, f32),
@@ -246,6 +277,8 @@ pub struct Panel {
     cities: Vec<Place>,
     turn: u32,
     pub said: String,
+    /// The words of the song beside the player.
+    pub stand: Stand,
     recording: bool,
     /// Where the drop in the list at the side is.
     shelf: Flow,
@@ -264,9 +297,9 @@ pub struct Panel {
 impl Panel {
     pub fn new(gpu: &Gpu, window: HWND) -> Result<Panel> {
         let mut panel = Panel {
-            window, tray: None, target: None, glass: None, layer: None, drop: Drop::new(), home: Rect::default(), from_bar: false, of: Who::Bar, source: None, show: Spring::new(0.0, CALM), stage: Stage::default(), page: None, up: Spring::new(0.0, (0.84, 520.0)), area: Rect::default(), scale: 1.0, leans: None, next: None, stays: false, anchor: (0, 0, false), zones: Vec::new(), slots: Vec::new(), slides: Vec::new(), faces: HashMap::new(), slide: None, gliders: HashMap::new(), round: 0.5, clear: false, names: Vec::new(),
-            hover: None, press: None, pressed: Spring::new(1.0, POP), focus: None, flows: HashMap::new(), scroll: Spring::far(0.0, SWIFT), mouse: (-1.0, -1.0), tall: 0.0, fields: Vec::new(), slot: None, draft: Task::default(),
-            cities: Vec::new(), turn: 0, said: String::new(), recording: false, shelf: Flow::new(0.0), from: (0.0, 0.0), came: 9.0, old: None, away: Spring::new(0.0, (1.0, 700.0)), was: String::new(), fixed: 0, blink: (true, Instant::now()), stale: false,
+            window, tray: None, target: None, glass: None, layer: None, drop: Drop::new(), home: Rect::default(), from_bar: false, of: Who::Bar, source: None, show: Spring::new(0.0, CALM), stage: Stage::default(), page: None, up: Spring::new(0.0, (0.84, 520.0)), area: Rect::default(), scale: 1.0, leans: None, next: None, stays: false, anchor: (0, 0, false), zones: Vec::new(), slots: Vec::new(), slides: Vec::new(), faces: HashMap::new(), slide: None, gliders: HashMap::new(), tiles: Vec::new(), grabbed: (0.0, 0.0), wheels: HashMap::new(), turns: Vec::new(), turned: None, spins: false, rolled: 0.0, round: 0.5, clear: false, paper: String::new(), names: Vec::new(),
+            hover: None, press: None, pressed: Spring::new(1.0, POP), focus: None, flows: HashMap::new(), drops: HashMap::new(), scroll: Spring::far(0.0, SWIFT), mouse: (-1.0, -1.0), tall: 0.0, fields: Vec::new(), slot: None, draft: Task::default(),
+            cities: Vec::new(), turn: 0, said: String::new(), stand: Stand::new(), recording: false, shelf: Flow::new(0.0), from: (0.0, 0.0), came: 9.0, old: None, away: Spring::new(0.0, (1.0, 700.0)), was: String::new(), fixed: 0, blink: (true, Instant::now()), stale: false,
         };
         panel.attach(gpu)?;
         Ok(panel)
@@ -287,6 +320,12 @@ impl Panel {
         if p.page.is_some_and(large) && (y < HEAD || x < p.zones[..p.fixed.min(p.zones.len())].iter().map(|z| z.area.x + z.area.w).filter(|r| *r < 260.0).fold(0.0, f32::max)) { hit(&p.zones[..p.fixed.min(p.zones.len())], x, y) } else { hit(&p.zones, x, y) }
     }
 
+    /// Whether a wheel lies there, in pixels of the window.
+    pub fn wheel_below(&self, x: f32, y: f32) -> bool {
+        let (x, y) = ((x + self.stage.screen.x - self.area.x) / self.scale, (y + self.stage.screen.y - self.area.y) / self.scale);
+        self.turns.iter().any(|t| t.area.has(x, y))
+    }
+
     /// Scrolls there by itself.
     fn slide_to(&mut self, to: f32) { self.scroll.kind = (1.0, 420.0); self.scroll.goal = to }
 
@@ -300,7 +339,7 @@ impl Panel {
     pub fn found(&mut self, tray: hidden::Found) { if self.shown() == Some(Page::Hidden) { (self.tray, self.stale) = (Some(tray), true) } }
 
     /// What scrolls, how far, and its scale.
-    pub fn reel(&mut self) -> Option<(&mut Spring, f32, f32)> { let most = self.tall - self.area.h / self.scale; (self.up.goal > 0.0).then_some((&mut self.scroll, most, self.scale)) }
+    pub fn reel(&mut self) -> Option<(&mut Spring, f32, f32)> { let most = self.tall - self.area.h / self.scale; (self.up.goal > 0.0 && !self.spins).then_some((&mut self.scroll, most, self.scale)) }
     pub fn beside_bar(&self) -> bool { matches!(self.shown(), Some(Page::Quick | Page::App | Page::Hidden | Page::Power | Page::Music | Page::Mixer)) || self.from_bar && !self.closed() }
 
     /// The bar goes away, so it closes into itself.
@@ -392,7 +431,7 @@ fn build() -> String {
 }
 
 /// Pages that are only as large as they need to be.
-fn menu(page: Page) -> bool { matches!(page, Page::Menu(_) | Page::Add | Page::App | Page::Quick | Page::Hidden | Page::Start | Page::Power | Page::Music | Page::Mixer) }
+fn menu(page: Page) -> bool { matches!(page, Page::Menu(_) | Page::Land | Page::Add | Page::App | Page::Quick | Page::Hidden | Page::Start | Page::Power | Page::Music | Page::Mixer) }
 
 /// Whether a page has names for its fields that are written down at once.
 fn live(page: Page) -> bool { matches!(page, Page::Note(_) | Page::Widget(_) | Page::Routine(_)) }
@@ -451,10 +490,12 @@ impl App {
         let leans = p.next.take().or(p.leans.filter(|_| p.stays));
         p.stays = false;
         if !going { (p.anchor, p.leans) = (anchor, leans) }
-        p.slide = None;
+        (p.slide, p.turned) = (None, None);
+        p.wheels.clear();
         (p.hover, p.press, p.focus, p.slot, p.recording) = (None, None, None, None, false);
         p.scroll.jump(0.0);
         p.flows.clear();
+        p.drops.clear();
         p.gliders.clear();
         p.zones.clear();
         p.fields.clear();
@@ -510,6 +551,8 @@ impl App {
             p.away.jump(0.0);
         }
         if page == Page::Walls { self.panel.names = self.walls() }
+        self.paper_now();
+        if page == Page::Land { self.pastes = land::pastes() }
         if page == Page::Hello(2) { self.sets.said.clear(); self.sets_read() }
         if matches!(page, Page::Setups | Page::Hello(2)) { if page == Page::Setups && self.sets.list.is_empty() { self.sets_read() } self.sets_picture(); }
         let p = &mut self.panel;
@@ -695,7 +738,37 @@ impl App {
                 all.push(row(signs::SETTINGS, "Settings", "", act(|a| { let p = a.panel.anchor; a.panel.anchor.2 = false; a.panel.page = None; a.show(Page::Settings, (p.0, p.1, false)) })));
                 if id.is_none() { all.push(row(signs::QUIT, "Quit Yugen", "", act(|a| a.end()))) }
             }
-            Page::Add => all.push(Item::Tiles(Kind::ALL.iter().map(|k| { let kind = *k; (kind.sign(), kind.name(), act(move |a| { a.close_panel(); a.add(kind) })) }).collect())),
+            Page::Land => {
+                let (x, y, _) = self.panel.anchor;
+                let does = move |what: Do| act(move |a: &mut App| { a.close_panel(); a.land_do(what) });
+                let opens = |to: &'static str| act(move |a: &mut App| { a.close_panel(); index::open(to) });
+                all.push(row(signs::PLUS, "Add a widget", "", act(|a| { let p = a.panel.anchor; a.show(Page::Add, p) })));
+                all.push(row(signs::WIDGET, if self.desk.editing { "Done editing" } else { "Move and resize widgets" }, "", act(|a| { a.close_panel(); let on = !a.desk.editing; a.edit(on) })));
+                all.push(row(signs::SETTINGS, "Settings of Yugen", "", act(|a| { let p = a.panel.anchor; a.panel.anchor.2 = false; a.panel.page = None; a.show(Page::Settings, (p.0, p.1, false)) })));
+                all.push(Item::Line);
+                all.push(row(signs::VIEWS, "View and sort", ON, act(|a| { a.land_look(); let p = a.panel.anchor; a.show(Page::Icons, p) })));
+                all.push(row(signs::AGAIN, "Refresh", "", does(Do::Refresh)));
+                if self.pastes { all.push(row(signs::IMPORT, "Paste", "", does(Do::Paste))) }
+                all.push(row(signs::FOLDER, "New folder", "", does(Do::Folder(x, y))));
+                all.push(row(signs::DESKTOP, "Display settings", "", opens("ms-settings:display")));
+                all.push(row(signs::PALETTE, "Personalise", "", opens("ms-settings:personalization-background")));
+                all.push(Item::Line);
+                all.push(row(signs::LIST, "More options", ON, does(Do::More(x, y))));
+            }
+            Page::Icons => {
+                all.push(Item::Back("View and sort".into(), Page::Land));
+                let Some(l) = self.land else { all.push(Item::Note("Explorer does not say how the icons lie there.".into())); return all };
+                let does = |what: Do| act(move |a: &mut App| a.land_do(what));
+                const SIZES: [i32; 3] = [32, 48, 96];
+                all.push(Item::Switch { name: "Show the icons", on: l.shown, go: does(Do::Shown) });
+                if l.shown {
+                    all.push(Item::Choice { name: "Size", names: vec!["Small", "Medium", "Large"], chosen: SIZES.iter().position(|s| *s == l.size).unwrap_or(usize::MAX), go: SIZES.map(|s| does(Do::Size(s))).into() });
+                    all.push(Item::Switch { name: "Keep them in order", on: l.alone, go: does(Do::Alone) });
+                    all.push(Item::Switch { name: "Align them to a grid", on: l.grid, go: does(Do::Grid) });
+                    all.push(Item::Chips { name: "Sort them now by", names: land::SORTS.to_vec(), chosen: usize::MAX, go: (0..4).map(|n| does(Do::Sort(n))).collect() });
+                }
+            }
+            Page::Add => { all.push(Item::Tiles(Kind::ALL.iter().map(|k| { let kind = *k; (kind.sign(), kind.name(), act(move |a| { a.close_panel(); a.add(kind) })) }).collect())); all.push(Item::Note("Drag one to its place on the desktop or into the bar, or click it.".into())) }
             Page::Hello(step) => {
                 let next = act(move |a: &mut App| a.open(Page::Hello(step + 1)));
                 let back = act(move |a: &mut App| a.open(Page::Hello(step.max(1) - 1)));
@@ -709,6 +782,7 @@ impl App {
                         all.push(Item::Title("Welcome to Yugen".into()));
                         all.push(Item::Say("A calm desktop in glass: widgets behind your windows, a quick search, a bar, a Start menu and a dynamic island.".into()));
                         all.push(Item::Say("Six short steps set it up. You see each choice at once, and everything can be changed later in Settings.".into()));
+                        if self.st.bar.on { all.push(Item::Note("The bar of Yugen stands in for the taskbar, which comes back when Yugen quits. You can turn that off in the step about the bar.".into())) }
                     }
                     1 => {
                         let l = &self.st.look;
@@ -763,7 +837,7 @@ impl App {
                         all.push(Item::Title("Try it once".into()));
                         all.push(Item::Tip { sign: signs::SEARCH, name: format!("Press {}", keys(self.st.keys)), more: if self.hotkey { "Finds apps, files and the web from anywhere. The same keys close it." } else { "Should open the search, but another program uses it. Choose a different one in Settings." }, done: self.tried[0] });
                         if self.st.bar.on { all.push(Item::Tip { sign: signs::DRAWER, name: "Press the Windows key".into(), more: "Opens the Start menu, with your apps and the power buttons.", done: self.tried[1] }) }
-                        all.push(Item::Tip { sign: signs::WIDGET, name: "Hold a widget to move it".into(), more: "The right button changes it. On an empty place it adds more, and leads to Settings.", done: false });
+                        all.push(Item::Tip { sign: signs::WIDGET, name: "Hold a widget to move it".into(), more: "Dropped on the bar, it moves in there. The right button changes it, and on an empty place it adds more.", done: false });
                         all.push(Item::Switch { name: "Start with Windows", on: starts(None), go: act(|a| { starts(Some(!starts(None))); a.panel.stale = true }) });
                     }
                 }
@@ -776,6 +850,7 @@ impl App {
                 all.push(Item::Group(signs::DESKTOP, "Desktop"));
                 all.push(Item::Switch { name: "Yugen bar in place of the taskbar", on: self.st.bar.on, go: act(|a| { let on = !a.st.bar.on; a.set_bar(on) }) });
                 all.push(Item::Switch { name: "Dynamic island at the top", on: self.st.isle.on, go: act(|a| a.st.isle.on = !a.st.isle.on) });
+                all.push(Item::Switch { name: "Yugen's menu on a right click", on: self.st.right, go: act(|a| a.st.right = !a.st.right) });
                 all.push(Item::Switch { name: "Start with Windows", on: starts(None), go: act(|a| { starts(Some(!starts(None))); a.panel.stale = true }) });
                 all.push(Item::Group(signs::SEARCH, "Search"));
                 all.push(row("", "Keys that open it", &if self.panel.recording { "Press the new keys".into() } else { keys(self.st.keys) }, act(|a| { let on = !a.panel.recording; a.record(on) })));
@@ -857,27 +932,30 @@ impl App {
             Page::Walls => {
                 all.push(Item::Title("Wallpaper".into()));
                 all.push(Item::Group(signs::WALLPAPER, "Pictures"));
-                all.push(Item::Pictures(self.panel.names.iter().map(|n| { let name = n.clone(); (format!("wall:{n}"), n.clone(), act(move |a| { a.use_wall(&name); a.panel.names = a.walls(); a.panel.stale = true })) }).collect()));
+                all.push(Item::Pictures(self.panel.names.iter().map(|n| { let name = n.clone(); (format!("wall:{n}"), n.clone(), act(move |a| { a.use_wall(&name); a.panel.paper = format!("wall:{name}"); a.panel.names = a.walls(); a.panel.stale = true })) }).collect()));
                 all.push(row(signs::PHOTO, "Your own picture", "", act(|_| sets::choose(sets::For::Wall))));
                 all.push(Item::Note("A click changes the wallpaper of Windows. The one you had stays here as Yours.".into()));
+                let rests = |a: &App| Item::Switch { name: "Pause it while a window is maximized", on: a.st.film_rests, go: act(|a| a.st.film_rests = !a.st.film_rests) };
                 let saves = |a: &App| Item::Switch { name: "Pause it on battery", on: a.st.film_saves, go: act(|a| a.st.film_saves = !a.st.film_saves) };
                 all.push(Item::Group(signs::DROP, "Afterglow"));
-                all.push(Item::Pictures(crate::glow::SCENES.iter().map(|(id, name, _)| (format!("glow:{id}"), name.to_string(), act(move |a| { a.moving.said.clear(); a.st.film = format!("{}{id}", crate::glow::MARK); a.panel.stale = true }))).collect()));
+                all.push(Item::Pictures(crate::glow::SCENES.iter().map(|(id, name, _)| (format!("glow:{id}"), name.to_string(), act(move |a| { a.moving.said.clear(); a.st.film = format!("{}{id}", crate::glow::MARK); a.paper_now(); a.panel.stale = true }))).collect()));
                 let glows = crate::glow::of(&self.st.film);
                 if glows.is_some() {
                     all.push(Item::Switch { name: "The pointer stirs it", on: self.st.film_stirs, go: act(|a| a.st.film_stirs = !a.st.film_stirs) });
+                    all.push(rests(self));
                     if self.status.battery.is_some() { all.push(saves(self)) }
-                    all.push(row(signs::CLOSE, "Back to the picture", "", act(|a| { a.st.film.clear(); a.panel.stale = true })));
+                    all.push(row(signs::CLOSE, "Back to the picture", "", act(|a| { a.st.film.clear(); a.paper_now(); a.panel.stale = true })));
                 }
-                all.push(Item::Link { text: "They rest while a large window covers them. From", name: "Afterglow", go: act(|_| index::open("https://sharknado55.github.io/afterglow/")) });
+                all.push(Item::Link { text: "They rest while something fills the screen. From", name: "Afterglow", go: act(|_| index::open("https://sharknado55.github.io/afterglow/")) });
                 all.push(Item::Group(signs::PLAY, "Your own video"));
                 let film = if glows.is_some() { String::new() } else { std::path::Path::new(&self.st.film).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
                 all.push(row(signs::PLAY, if film.is_empty() { "Choose a video" } else { "Another video" }, &film, act(|_| sets::choose(sets::For::Film))));
                 if !film.is_empty() {
-                    all.push(row(signs::CLOSE, "Back to the picture", "", act(|a| { a.st.film.clear(); a.panel.stale = true })));
+                    all.push(row(signs::CLOSE, "Back to the picture", "", act(|a| { a.st.film.clear(); a.paper_now(); a.panel.stale = true })));
+                    all.push(rests(self));
                     if self.status.battery.is_some() { all.push(saves(self)) }
                 }
-                all.push(Item::Note(if self.moving.guest { "Another program shows a live wallpaper, such as Lively. Yugen follows that one, and its own waits until it is closed.".into() } else if self.moving.said.is_empty() { "It plays without sound and rests while a large window covers it. Icons on the desktop lie behind it.".into() } else { self.moving.said.clone() }));
+                all.push(Item::Note(if self.moving.guest { "Another program shows a live wallpaper, such as Lively. Yugen follows that one, and its own waits until it is closed.".into() } else if self.moving.said.is_empty() { "It plays without sound and rests while something fills the screen. Icons on the desktop lie behind it.".into() } else { self.moving.said.clone() }));
                 all.push(Item::End);
             }
             Page::Setups => {
@@ -949,20 +1027,23 @@ impl App {
                 all.push(Item::Group(signs::LYRICS, "Lyrics"));
                 let words = |name, on: bool, f: fn(&mut crate::store::Words) -> &mut bool| Item::Switch { name, on, go: act(move |a| { let b = f(&mut a.st.lyrics); *b = !*b; a.isle.stale = true }) };
                 let l = &self.st.lyrics;
-                all.push(words("Lyrics of the song", l.on, |l| &mut l.on));
+                all.push(Item::Switch { name: "Lyrics beside the music", on: l.on, go: act(|a| a.lyrics_turn()) });
                 if l.on {
                     all.push(Item::Choice { name: "From", names: crate::lyrics::NAMES.to_vec(), chosen: l.from.min(2) as usize, go: (0..3).map(|n| act(move |a| a.st.lyrics.from = n)).collect() });
                     all.push(words("The line of the moment in the small island", l.small, |l| &mut l.small));
                 }
-                all.push(Item::Note("They are looked up on the internet: the service learns the names of the songs you play.".into()));
+                all.push(Item::Note("They stand beside the cover in the island, in the player of the bar and on the music widget. They are looked up on the internet: the service learns the names of the songs you play.".into()));
                 all.push(Item::Group(signs::TUNE, "How it behaves"));
+                let mut pages = vec!["What is going on"];
+                pages.extend(crate::isle::FIRST);
+                all.push(Item::Chips { name: "It opens on", chosen: i.first as usize, go: (0..pages.len()).map(|n| act(move |a| a.st.isle.first = n as u8)).collect(), names: pages });
                 all.push(switch("Open with a click", i.click, |i| &mut i.click));
                 all.push(switch("Hide it until the pointer is at the top", i.shy, |i| &mut i.shy));
                 all.push(Item::End);
             }
             Page::Parts => {
                 all.push(Item::Title("Arrange the bar".into()));
-                all.push(Item::Note("Drag anything in the bar to a new place. Drag it up and away to take it out.".into()));
+                all.push(Item::Note("Drag anything in the bar to a new place, or up and away to take it out. Drag one of these into it, or click it.".into()));
                 let left: Vec<_> = Part::ALL.iter().filter(|p| !self.st.bar.has(**p) && (**p != Part::Battery || self.status.battery.is_some())).map(|p| { let part = *p; (part.sign(), part.name(), act(move |a| { a.st.bar.put(part); a.bar.arranged() })) }).collect();
                 if !left.is_empty() { all.push(Item::Tiles(left)) }
                 all.push(Item::Buttons(vec![
@@ -1123,11 +1204,14 @@ impl App {
                     }
                     Kind::Timer => {
                         const LENGTHS: [u16; 5] = [10, 15, 25, 45, 60];
+                        let one = |many, at: u16, label| Reel { many, at: at as usize, say: |n| n.to_string(), label, round: true };
+                        all.push(Item::Reels(vec![one(24, w.minutes / 60, "hours"), one(60, w.minutes % 60, "min")], Rc::new(move |a, nth, to| if let Some(w) = a.st.widget_mut(id) {
+                            w.minutes = (if nth == 0 { to as u16 * 60 + w.minutes % 60 } else { w.minutes / 60 * 60 + to as u16 }).max(1);
+                        })));
                         all.push(Item::Choice {
-                            name: "Minutes", names: vec!["10", "15", "25", "45", "60"], chosen: LENGTHS.iter().position(|l| *l == w.minutes).unwrap_or(usize::MAX),
+                            name: "Often used", names: vec!["10 min", "15 min", "25 min", "45 min", "1 h"], chosen: LENGTHS.iter().position(|l| *l == w.minutes).unwrap_or(usize::MAX),
                             go: LENGTHS.iter().map(|l| { let l = *l; change(id, move |w| w.minutes = l) }).collect(),
                         });
-                        all.push(Item::Step { name: "Exactly", value: format!("{} min", w.minutes), less: change(id, |w| w.minutes = w.minutes.saturating_sub(5).max(5)), more: change(id, |w| w.minutes = (w.minutes + 5).min(180)) });
                     }
                     Kind::Water => all.push(Item::Step { name: "Glasses a day", value: w.goal.to_string(), less: change(id, |w| w.goal = (w.goal - 1).max(1)), more: change(id, |w| w.goal = (w.goal + 1).min(20)) }),
                     Kind::Weather => {
@@ -1156,16 +1240,35 @@ impl App {
                         let now = day::local();
                         let (y, m, d) = day::parse(&w.day).unwrap_or((now.wYear as i32, now.wMonth as i32, now.wDay as i32));
                         let to = move |y: i32, m: i32, d: i32| change(id, move |w| { let (y, m) = day::month(y, m, 0); w.day = format!("{:04}-{m:02}-{:02}", y.clamp(1970, 2200), d.clamp(1, day::length(y, m))) });
-                        let around = |d: i32| { let n = day::length(y, m); (d + n - 1) % n + 1 };
-                        all.push(Item::Step { name: "Day", value: d.to_string(), less: to(y, m, around(d - 1)), more: to(y, m, around(d + 1)) });
-                        all.push(Item::Step { name: "Month", value: day::MONTHS[m as usize - 1][..3].into(), less: to(y, m - 1, d), more: to(y, m + 1, d) });
-                        all.push(Item::Step { name: "Year", value: y.to_string(), less: to(y - 1, m, d), more: to(y + 1, m, d) });
+                        all.push(Item::Reels(vec![
+                            Reel { many: day::length(y, m) as usize, at: d as usize - 1, say: |n| (n + 1).to_string(), label: "", round: true },
+                            Reel { many: 12, at: m as usize - 1, say: |n| day::MONTHS[n].into(), label: "", round: true },
+                            Reel { many: 231, at: (y - 1970).clamp(0, 230) as usize, say: |n| (n + 1970).to_string(), label: "", round: false },
+                        ], Rc::new(move |a, nth, n| { let n = n as i32; let go = match nth { 0 => to(y, m, n + 1), 1 => to(y, n + 1, d), _ => to(n + 1970, m, d) }; go(a) })));
                     }
                     Kind::Routine => all.push(row(signs::EDIT, "Change the steps", "", act(move |a| a.open(Page::Routine(id))))),
                     Kind::Done => all.push(row(signs::AGAIN, "Clear the list", "", act(|a| a.st.done.clear()))),
                     Kind::Photo => all.push(row(signs::PHOTO, if w.picture.is_empty() { "Choose a picture" } else { "Another picture" }, "", act(move |a| a.pick_photo(id)))),
-                    Kind::Music => all.push(Item::Note("Shows what any app plays, and stops or skips it.".into())),
-                    Kind::System => all.push(Item::Note("How busy the processor is, and how full the memory, the disk and the battery are.".into())),
+                    Kind::Music => {
+                        let on = w.lyrics && self.st.lyrics.on;
+                        all.push(Item::Switch { name: "Lyrics", on, go: act(move |a| {
+                            if let Some(w) = a.st.widget_mut(id) { w.lyrics = !on }
+                            if !on && !a.st.lyrics.on { a.lyrics_turn() }
+                        }) });
+                        all.push(Item::Note(if w.w < 140.0 || w.h < 140.0 { "The lyrics have room from two rows on. Make the widget higher to see them." } else { "The names of the songs you play are sent to the service that knows the lyrics." }.into()));
+                    }
+                    Kind::System => {
+                        let mut one = |name, on, f: fn(&mut Widget)| all.push(Item::Switch { name, on, go: change(id, f) });
+                        one("Processor", w.cpu, |w| w.cpu = !w.cpu);
+                        one("Graphics card", w.gpu, |w| w.gpu = !w.gpu);
+                        one("Memory", w.memory, |w| w.memory = !w.memory);
+                        one("Disk", w.disk, |w| w.disk = !w.disk);
+                        if self.status.battery.is_some() { one("Battery", w.battery, |w| w.battery = !w.battery) }
+                        one("Download", w.down, |w| w.down = !w.down);
+                        one("Upload", w.up, |w| w.up = !w.up);
+                        one("Moving rings", w.flows, |w| w.flows = !w.flows);
+                        all.push(Item::Note("The rings glide to each new number. Without that they jump, which takes less power.".into()));
+                    }
                     Kind::Apps => {
                         all.push(row(signs::APPS, "Choose the apps", "", act(move |a| a.open(Page::Apps(id)))));
                         all.push(Item::Switch { name: "Names below the icons", on: w.names, go: change(id, |w| w.names = !w.names) });
@@ -1245,7 +1348,7 @@ impl App {
         all
     }
 
-    fn wide(&self) -> f32 { match self.panel.page { Some(Page::Hidden) => hidden::size().map_or(if matches!(self.panel.tray, Some(hidden::Found::Icons(_) | hidden::Found::Unread)) { 290.0 } else { 190.0 }, |s| (s.0 as f32 / self.panel.scale + 20.0).max(60.0)), Some(Page::Menu(_)) => 290.0, Some(Page::Add) => 400.0, Some(Page::App | Page::Start) => 270.0, Some(Page::Quick | Page::Mixer) => 370.0, Some(Page::Music) => 380.0, Some(Page::Power) => 230.0,
+    fn wide(&self) -> f32 { match self.panel.page { Some(Page::Hidden) => hidden::size().map_or(if matches!(self.panel.tray, Some(hidden::Found::Icons(_) | hidden::Found::Unread)) { 290.0 } else { 190.0 }, |s| (s.0 as f32 / self.panel.scale + 20.0).max(60.0)), Some(Page::Menu(_) | Page::Land) => 290.0, Some(Page::Add) => 400.0, Some(Page::App | Page::Start) => 270.0, Some(Page::Quick | Page::Mixer) => 370.0, Some(Page::Music) => self.song.as_ref().map_or(380.0, |s| crate::player::size(s, self.worded()).0), Some(Page::Power) => 230.0,
         Some(page) if large(page) => { let w = self.screen_at(self.panel.anchor.0, self.panel.anchor.1).work; ((w.right - w.left) as f32 / self.panel.scale - 28.0).min(780.0) }
         _ => 440.0,
     } }
@@ -1295,6 +1398,9 @@ impl App {
         self.open(Page::Setups);
     }
 
+    /// Whether the player has words to show.
+    fn worded(&self) -> bool { self.st.lyrics.on && !self.lyrics.lines.is_empty() }
+
     /// How high an item is.
     fn tall(&self, item: &Item) -> f32 {
         let w = self.sides().2;
@@ -1320,9 +1426,11 @@ impl App {
             Item::Slider { .. } => slider::TALL + 12.0,
             Item::Voice { .. } => 22.0 + slider::TALL,
             Item::Space(h) => *h,
-            Item::Player => self.song.as_ref().map_or(60.0, crate::player::tall) - 20.0,
+            Item::Line => 13.0,
+            Item::Player => self.song.as_ref().map_or(60.0, |s| crate::player::size(s, self.worded()).1) - 20.0,
             Item::Row { .. } | Item::Switch { .. } | Item::Step { .. } => 46.0,
             Item::Choice { .. } => 26.0 + 46.0 + 10.0,
+            Item::Reels(..) => wheel::TALL + 14.0,
             Item::Field { .. } => 62.0,
             Item::Buttons(_) => 64.0,
         }
@@ -1354,8 +1462,8 @@ impl App {
             let r = edge.front(front, home, w, h, rect(work.left as f32, work.top as f32, ww, wh), gap);
             (r.x, r.y)
         } else if at {
-            // A menu opens away from the edge it is next to.
-            (ax as f32, if ay as f32 + h > work.bottom as f32 { ay as f32 - h } else { ay as f32 })
+            // A menu opens away from the edge it is next to. The player grows to both sides when words come.
+            (if p.page == Some(Page::Music) { ax as f32 + PLAYER * s - w / 2.0 } else { ax as f32 }, if ay as f32 + h > work.bottom as f32 { ay as f32 - h } else { ay as f32 })
         } else { (work.left as f32 + (ww - w) / 2.0, if fresh { work.top as f32 + (wh - h) / 2.0 } else { p.area.y }) };
         let x = x.clamp(work.left as f32 + gap, (work.right as f32 - w - gap).max(work.left as f32 + gap)).round();
         let y = y.clamp(work.top as f32 + gap, (work.bottom as f32 - h - gap).max(work.top as f32 + gap)).round();
@@ -1377,13 +1485,20 @@ impl App {
         let pressed = self.panel.pressed.step(seconds);
         let mut flowing = false;
         for f in self.panel.flows.values_mut() { flowing |= f.step(seconds) }
-        if self.panel.page == Some(Page::Music) && self.tune.step(seconds) { flowing = true }
+        for d in self.panel.drops.values_mut() { flowing |= d.step(seconds) }
+        if self.panel.page == Some(Page::Music) {
+            flowing |= self.tune.step(seconds) | self.panel.stand.step(seconds);
+            let seen = self.panel.show.at > 0.1 && !self.panel.zones.is_empty();
+            self.panel.stand.follow(&self.lyrics, self.song.as_ref().filter(|_| self.st.lyrics.on), seen);
+            flowing |= self.panel.stand.line.moving() || self.panel.stand.how.moving();
+        }
         for g in self.panel.gliders.values_mut() { flowing |= g.step(seconds) }
+        for w in self.panel.wheels.values_mut() { flowing |= w.step(seconds) }
         let rolls = self.panel.scroll.step(seconds);
         flowing |= self.panel.shelf.step(seconds) | rolls;
         let leaves = self.panel.away.step(seconds);
         if self.panel.came < COMES { self.panel.came = if MOVES.get() { self.panel.came + seconds } else { COMES }; flowing = true }
-        if self.panel.up.goal == 0.0 && self.panel.up.at < 0.02 && self.panel.drop.left() < 4.0 {
+        if self.panel.up.goal == 0.0 && self.panel.up.at < 0.02 && self.panel.drop.left() < 4.0 && self.carries.is_none() {
             self.panel.page = None;
             self.panel.up.jump(0.0);
             self.panel.zones.clear();
@@ -1507,14 +1622,27 @@ impl App {
         let (rail, left, room) = self.sides();
         let big = rail > 0.0;
         let found = big && self.panel.fields.first().is_some_and(|f| !f.text.trim().is_empty());
-        let App { panel, gpu, scene, sets, song, desk, tune, .. } = self;
-        let Panel { layer, area, scale, zones, slots, slides, faces, gliders, hover, press, pressed, focus, flows, scroll, fields, slot, blink, shelf, from, came, was, fixed, page, .. } = panel;
+        let App { panel, gpu, scene, sets, song, desk, tune, lyrics, st, .. } = self;
+        let Panel { layer, area, scale, zones, slots, slides, faces, gliders, tiles, wheels, turns, paper, hover, press, pressed, focus, flows, drops, scroll, fields, slot, blink, shelf, from, came, was, fixed, page, stand, .. } = panel;
         let Some(layer) = layer else { return };
         // Switches and choices flow to where they are now.
         for (i, item) in items.iter().enumerate() {
             if let Item::Slider { value, .. } | Item::Range { value, .. } | Item::Voice { value, .. } = item { gliders.entry(i).or_insert_with(|| Glider::new(value.clamp(0.0, 1.0))).follow(*value) }
+            if let Item::Reels(all, _) = item { for (n, r) in all.iter().enumerate() { wheels.entry((i, n)).or_insert_with(|| Wheel::new(r.at)).follow(r.at, r.many, r.round) } }
             if let Item::Player = item { gliders.entry(i).or_insert_with(|| Glider::new(heard)).follow(heard) }
-            let to = match item { Item::Switch { on, .. } => *on as usize as f32, Item::Choice { chosen, names, .. } => if *chosen < names.len() { *chosen as f32 } else { -9.0 }, _ => continue };
+            let to = match item {
+                Item::Switch { on, .. } => *on as usize as f32,
+                Item::Choice { chosen, names, .. } => {
+                    let one = *chosen < names.len();
+                    let drop = drops.entry(i).or_insert_with(|| Spring::new(one as u8 as f32, SWIFT));
+                    drop.goal = one as u8 as f32;
+                    // It goes where it stands, and comes back where it belongs, without crossing the names between.
+                    if !one { flows.entry(i).or_insert_with(|| Flow::new(0.0)); continue }
+                    if drop.at < 0.3 { if let Some(f) = flows.get_mut(&i) { f.jump(*chosen as f32) } }
+                    *chosen as f32
+                }
+                _ => continue,
+            };
             flows.entry(i).or_insert_with(|| Flow::new(to)).go(to);
         }
         let (w, h) = (area.w / *scale, area.h / *scale);
@@ -1523,6 +1651,8 @@ impl App {
         let (from, came) = (*from, *came);
         slots.clear();
         slides.clear();
+        turns.clear();
+        tiles.clear();
         let mut made = Vec::new();
         let _ = gpu.paint(layer, area.w as u32, area.h as u32, (area.x, area.y), *scale, scene, |p| {
             let all = rect(0.0, 0.0, w, h);
@@ -1616,7 +1746,7 @@ impl App {
                         Item::Space(_) => {}
                         Item::Player => if let Some(song) = song.as_ref() {
                             let at = rect(0.0, y - edge, w, high + 2.0 * edge);
-                            if let Some(area) = crate::player::draw(&mut ui, at, song, desk.cover.as_ref(), &gliders[&i], tune.to) {
+                            if let Some(area) = crate::player::draw(&mut ui, at, &crate::player::View { song, cover: desk.cover.as_ref(), seek: &gliders[&i], to: tune.to, lyrics, wanted: st.lyrics.on, stand }) {
                                 slides.push((ui.zones.len(), i, area, set(|a, to| a.song_to(to))));
                                 ui.zones.push(Zone { area, act: act(|_| {}) });
                             }
@@ -1664,6 +1794,7 @@ impl App {
                             let each = (wide + 24.0) / 3.0;
                             for (k, (sign, name, go)) in all.iter().enumerate() {
                                 let spot = rect(left - 12.0 + each * (k % 3) as f32, y + 84.0 * (k / 3) as f32, each, 84.0).inset(3.0);
+                                tiles.push((ui.zones.len(), name));
                                 ui.button(spot, 20.0, go.clone(), |p| {
                                     p.icon(sign, spot.middle().0 - 14.0, spot.y + 12.0, 28.0, bright(accent));
                                     p.text(name, spot.x, spot.y + 48.0, spot.w, LABEL, white(1.0), Side::Middle, 1);
@@ -1687,6 +1818,11 @@ impl App {
                             for (k, (key, name, go)) in all.iter().enumerate() {
                                 let spot = rect(left + (each + 10.0) * (k % 3) as f32, y + (tall + 32.0) * (k / 3) as f32, each, tall);
                                 ui.button(spot, 14.0, go.clone(), |p| match sets.pictures.get(key) { Some(Some(b)) => p.photo(b, spot, 14.0), _ => p.fill(spot, 14.0, WELL) });
+                                if *key == *paper {
+                                    ui.p.frame(rect(spot.x - 3.0, spot.y - 3.0, spot.w + 6.0, spot.h + 6.0), 17.0, bright(accent), 2.5);
+                                    ui.p.disc(spot.right() - 17.0, spot.y + 17.0, 11.0, accent);
+                                    ui.p.icon(signs::CHECK, spot.right() - 25.0, spot.y + 9.0, 16.0, on(accent));
+                                }
                                 ui.p.text(name, spot.x, spot.bottom() + 5.0, each, LABEL, SOFT, Side::Middle, 1);
                             }
                         }
@@ -1727,7 +1863,7 @@ impl App {
                                 if past > 0.0 { p.icon(sign, left, y + high / 2.0 - 11.0, 22.0, c) }
                                 let room = if more.is_empty() { wide - past } else { wide * 0.62 - past };
                                 let (nw, _) = p.text(name, left + past, middle(BODY), room, BODY, white(1.0), Side::Left, 1);
-                                p.text(more, left + past + nw + 12.0, middle(LABEL), wide - nw - past - 12.0, LABEL, SOFT, Side::Right, 1);
+                                if more == ON { p.icon(signs::RIGHT, left + wide - 22.0, y + high / 2.0 - 12.0, 24.0, SOFT) } else { p.text(more, left + past + nw + 12.0, middle(LABEL), wide - nw - past - 12.0, LABEL, SOFT, Side::Right, 1); }
                             });
                         }
                         Item::Switch { name, go, .. } => {
@@ -1738,7 +1874,7 @@ impl App {
                         Item::Choice { name, names, chosen, go } => {
                             ui.p.text(name, left, y + 2.0, wide, LABEL, SOFT, Side::Left, 1);
                             let flow = flows[&i];
-                            ui.choice(rect(left, y + 26.0, wide, 46.0), names, &flow, *chosen, go.clone());
+                            ui.choice(rect(left, y + 26.0, wide, 46.0), names, &flow, drops[&i].at, *chosen, go.clone());
                         }
                         Item::Slider { sign, text, set, tap, more, .. } => {
                             let area = rect(left + 34.0, y + 6.0, wide - 34.0 - 42.0 - 26.0, slider::TALL);
@@ -1810,6 +1946,21 @@ impl App {
                             ui.p.text(value, left + wide - 114.0, middle(BODY), 76.0, BODY, white(1.0), Side::Middle, 1);
                             ui.round(rect(left + wide - 38.0, y + 4.0, 38.0, 38.0), signs::PLUS, more.clone());
                         }
+                        Item::Line => ui.p.fill(rect(left, y + 6.0, wide, 1.0), 0.0, white(0.14)),
+                        Item::Reels(all, set) => {
+                            let pane = rect(left, y + 4.0, wide, wheel::TALL);
+                            ui.p.fill(pane, 24.0, WELL);
+                            ui.p.fill(rect(pane.x + 8.0, pane.middle().1 - 19.0, pane.w - 16.0, 38.0), 14.0, white(0.12));
+                            let each = (pane.w - 24.0) / all.len() as f32;
+                            for (n, r) in all.iter().enumerate() {
+                                let area = rect(pane.x + 12.0 + each * n as f32, pane.y, each, pane.h);
+                                let zone = ui.zones.len();
+                                if ui.focus == Some(zone) { ui.p.frame(rect(area.x + 2.0, area.middle().1 - 17.0, area.w - 4.0, 34.0), 12.0, bright(accent), 2.0) }
+                                turns.push(wheel::Place { zone, item: i, nth: n, area, many: r.many, round: r.round, set: set.clone() });
+                                ui.zones.push(Zone { area, act: act(|_| {}) });
+                                wheels[&(i, n)].draw(ui.p, area, r);
+                            }
+                        }
                         Item::Field { slot: n, hint } => {
                             let n = *n;
                             let area = rect(left, y + 4.0, wide, 50.0);
@@ -1834,19 +1985,34 @@ impl App {
     }
 
     pub fn panel_mouse(&mut self, kind: Mouse, x: f32, y: f32) {
+        let (px, py) = (x + self.panel.stage.screen.x, y + self.panel.stage.screen.y);
+        // What was taken out of the page goes on below the pointer, which still belongs to this window.
+        if self.carries.is_some() { return self.carry_on(kind, px, py) }
         if self.panel.up.goal == 0.0 { return }
+        if let (Mouse::Move, Some(z)) = (kind, self.panel.press) {
+            let from = self.panel.grabbed;
+            if (px - from.0).hypot(py - from.1) > 8.0 * self.panel.scale {
+                let name = self.panel.tiles.iter().find(|t| t.0 == z).map(|t| t.1);
+                let load = name.and_then(|n| match self.panel.page { Some(Page::Parts) => Part::ALL.into_iter().find(|p| p.name() == n).map(Load::Part), Some(Page::Add | Page::Widgets) => Kind::ALL.into_iter().find(|k| k.name() == n).map(Load::Widget), _ => None });
+                if let Some(load) = load { return self.carry(load, px, py) }
+            }
+        }
         let p = &mut self.panel;
-        let (px, py) = (x + p.stage.screen.x, y + p.stage.screen.y);
         if kind == Mouse::Down && !p.area.has(px, py) { return self.panel_away() }
         let (x, y) = ((px - p.area.x) / p.scale, (py - p.area.y) / p.scale);
         p.mouse = if kind == Mouse::Leave { (-1.0, -1.0) } else { (x, y) };
         let over = p.over(x, y);
         match kind {
             Mouse::Move if p.slide.is_some() => return self.slide(x),
+            Mouse::Move if p.turned.is_some() => {
+                if let (Some(t), wheels) = (&p.turned, &mut p.wheels) { if let Some(w) = wheels.get_mut(&(t.item, t.nth)) { w.pull(y, t.many, t.round) } }
+                p.stale = true;
+            }
             Mouse::Move => if p.hover != over { p.hover = over; p.stale = true },
             Mouse::Leave => { p.hover = None; p.stale = true }
             Mouse::Down => {
                 p.press = over;
+                p.grabbed = (px, py);
                 p.focus = None;
                 p.pressed.jump(0.95);
                 p.stale = true;
@@ -1855,6 +2021,11 @@ impl App {
                     // Taking hold of the knob itself chooses nothing yet.
                     if p.gliders.get_mut(&i).is_some_and(|g| g.take(area, x)) { return }
                     return self.slide(x);
+                }
+                if let Some(t) = over.and_then(|o| p.turns.iter().find(|t| t.zone == o)).cloned() {
+                    if let Some(w) = p.wheels.get_mut(&(t.item, t.nth)) { w.take(y) }
+                    (p.turned, p.press, p.slot) = (Some(t), None, None);
+                    return;
                 }
                 if let Some((_, n, area)) = over.and_then(|o| p.slots.iter().find(|s| s.0 == o)).copied() {
                     p.slot = Some(n);
@@ -1865,6 +2036,11 @@ impl App {
                     p.fields[n].go(to, false);
                     p.awake();
                 }
+            }
+            Mouse::Up if p.turned.is_some() => {
+                let Some(t) = p.turned.take() else { return };
+                p.pressed.goal = 1.0;
+                self.spin(&t, |w, t| w.drop(y - t.area.middle().1, t.many, t.round));
             }
             Mouse::Up => {
                 if let Some(g) = p.slide.take().and_then(|s| p.gliders.get_mut(&s.0)) { g.drop() }
@@ -1885,6 +2061,27 @@ impl App {
         }
     }
 
+    /// Turns a wheel and tells what it is for where it goes.
+    fn spin(&mut self, t: &wheel::Place, how: impl FnOnce(&mut Wheel, &wheel::Place) -> usize) {
+        let Some(to) = self.panel.wheels.get_mut(&(t.item, t.nth)).map(|w| how(w, t)) else { return };
+        (t.set)(self, t.nth, to);
+        self.panel.stale = true;
+    }
+
+    /// The wheel that the keys turn: the one that was reached with them, or the one below the pointer.
+    fn wheel_in_use(&self) -> Option<wheel::Place> {
+        let p = &self.panel;
+        p.turns.iter().find(|t| p.focus.map_or(t.area.has(p.mouse.0, p.mouse.1), |f| f == t.zone)).cloned()
+    }
+
+    /// Finds out which wallpaper is the one in use.
+    fn paper_now(&mut self) {
+        if self.panel.page != Some(Page::Walls) { return }
+        self.panel.paper = match crate::glow::of(&self.st.film) { Some(n) => format!("glow:{}", crate::glow::SCENES[n].0), None if self.st.film.is_empty() => format!("wall:{}", sets::in_use()), None => String::new() };
+    }
+
+    pub fn panel_let_go(&mut self) { let p = &mut self.panel; (p.press, p.pressed.goal, p.stale) = (None, 1.0, true) }
+
     fn slide(&mut self, x: f32) {
         let Some((i, area, set)) = self.panel.slide.clone() else { return };
         let Some(to) = self.panel.gliders.get_mut(&i).map(|g| g.pull(area, x)) else { return };
@@ -1895,6 +2092,13 @@ impl App {
     pub fn panel_wheel(&mut self, by: f32) {
         let p = &mut self.panel;
         if p.up.goal == 0.0 { return }
+        if let Some(t) = p.turns.iter().find(|t| t.area.has(p.mouse.0, p.mouse.1)).cloned() {
+            // A touchpad sends many small steps.
+            p.rolled += by;
+            let whole = p.rolled.trunc();
+            p.rolled -= whole;
+            return if whole != 0.0 { self.spin(&t, |w, t| w.turn(-whole, t.many, t.round)) };
+        }
         let most = p.tall - p.area.h / p.scale;
         roll(&mut p.scroll, by, 100.0, most);
     }
@@ -1903,6 +2107,7 @@ impl App {
         if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0 { return }
         // In the settings it looks for what is typed, without a click on the field.
         if self.panel.slot.is_none() && self.panel.shown().is_some_and(large) && !self.panel.recording && !c.is_control() && !c.is_whitespace() { self.panel.slot = Some(0) }
+        if let (Some(d), Some(t), None) = (c.to_digit(10), self.wheel_in_use(), self.panel.slot) { return self.spin(&t, |w, t| w.digit(d as usize, t.many, t.round)) }
         let Some(n) = self.panel.slot else { return };
         self.panel.fields[n].put(&c.to_string());
         self.typed();
@@ -1930,6 +2135,7 @@ impl App {
             p.scroll.jump(0.0);
             (p.focus, p.hover) = (None, None);
             p.flows.clear();
+        p.drops.clear();
             p.gliders.clear();
             return;
         }
@@ -1944,6 +2150,7 @@ impl App {
     }
 
     pub fn panel_key(&mut self, key: VIRTUAL_KEY) {
+        if self.carries.is_some() && key == VK_ESCAPE { return self.carry_back() }
         let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
         if self.panel.recording {
@@ -1993,6 +2200,7 @@ impl App {
                 go(self, (at.max(0.0) + if key == VK_LEFT { -0.05 } else { 0.05 }).clamp(0.0, 1.0));
                 self.panel.stale = true;
             },
+            VK_UP | VK_DOWN if self.panel.slot.is_none() && self.wheel_in_use().is_some() => if let Some(t) = self.wheel_in_use() { self.spin(&t, |w, t| w.turn(if key == VK_UP { -1.0 } else { 1.0 }, t.many, t.round)) },
             VK_ESCAPE if self.panel.page.is_some_and(large) && !self.panel.fields[0].text.is_empty() => { self.panel.fields[0] = Field::default(); self.typed() }
             VK_ESCAPE => self.close_panel(),
             VK_RETURN => match (self.panel.focus, self.panel.page, self.panel.slot) {

@@ -3,12 +3,12 @@
 
 use crate::gpu::{pcw, wide};
 use crate::{send, Mail};
-use std::{sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc, Mutex}, time::Duration};
+use std::{sync::{atomic::{AtomicBool, Ordering::Relaxed}, mpsc, Mutex}, time::{Duration, Instant}};
 use windows::core::{Interface, Result, BSTR, GUID, PCWSTR, VARIANT};
-use windows::Win32::Foundation::{E_FAIL, SIZE};
+use windows::Win32::Foundation::{E_FAIL, FILETIME, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::EnhancedStorage::PKEY_Link_TargetParsingPath;
-use windows::Win32::System::Com::*;
+use windows::Win32::System::{Com::*, Registry::*};
 use windows::Win32::UI::Shell::{PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY}, *};
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
@@ -70,8 +70,44 @@ unsafe fn text(item: &IShellItem, kind: SIGDN) -> Result<String> {
     text.map_err(|_| E_FAIL.into())
 }
 
-/// Everything the Start menu has, apps from the Store included.
-pub fn apps() { shell(|| send(Mail::Apps(list().unwrap_or_default()))) }
+/// Everything the Start menu has, apps from the Store included. Reading it takes a while, so nothing is sent while it is still
+/// the same as the last time.
+pub fn apps() {
+    static LAST: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+    shell(|| {
+        let now = installed();
+        if LAST.lock().unwrap().is_some_and(|l| l.0 == now && l.1.elapsed() < Duration::from_secs(1800)) { return }
+        let Ok(all) = list() else { return send(Mail::Apps(Vec::new())) };
+        *LAST.lock().unwrap() = Some((now, Instant::now()));
+        send(Mail::Apps(all));
+    })
+}
+
+/// A number that is another one after an app came or went: from when the folders of the Start menu and the list of Store apps changed.
+fn installed() -> u64 {
+    let mut sum = 0u64;
+    let mut note = |n: u64| sum = sum.rotate_left(7) ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut left: Vec<std::path::PathBuf> = ["APPDATA", "ProgramData"].iter().filter_map(std::env::var_os).map(|f| std::path::Path::new(&f).join("Microsoft\\Windows\\Start Menu")).collect();
+    while let Some(folder) = left.pop() {
+        for f in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let Ok(about) = f.metadata() else { continue };
+            note(about.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos() as u64) ^ about.len());
+            if about.is_dir() { left.push(f.path()) }
+        }
+    }
+    unsafe {
+        let mut key = HKEY::default();
+        let name = windows::core::w!("Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages");
+        if RegOpenKeyExW(HKEY_CURRENT_USER, name, 0, KEY_READ, &mut key).is_ok() {
+            let (mut count, mut when) = (0, FILETIME::default());
+            let _ = RegQueryInfoKeyW(key, windows::core::PWSTR::null(), None, None, Some(&mut count), None, None, None, None, None, None, Some(&mut when));
+            let _ = RegCloseKey(key);
+            note((when.dwHighDateTime as u64) << 32 | when.dwLowDateTime as u64);
+            note(count as u64);
+        }
+    }
+    sum
+}
 
 pub fn list() -> Result<Vec<App>> {
     unsafe {
@@ -141,23 +177,35 @@ pub fn icons(paths: Vec<String>, size: i32) {
 /// What files look like: a small picture of them, or their icon.
 pub fn thumbs(paths: Vec<String>) { shell(move || for path in paths { let p = picture(&path, 112, SIIGBF_RESIZETOFIT).ok(); send(Mail::Thumb(path, p)) }) }
 
+/// With a number at the end that only fits what is before it. These files are not worth waiting for the disk, so a power cut can leave
+/// half of one.
+fn seal(mut all: Vec<u8>) -> Vec<u8> { let n = sum(&all); all.extend(n.to_le_bytes()); all }
+fn sealed(all: &[u8]) -> Option<&[u8]> { let (what, n) = all.split_at_checked(all.len().checked_sub(8)?)?; (n == sum(what).to_le_bytes()).then_some(what) }
+fn sum(all: &[u8]) -> u64 { all.iter().fold(0xcbf2_9ce4_8422_2325, |n, b| (n ^ *b as u64).wrapping_mul(0x100_0000_01b3)) }
+
 /// The glyph of an app. It is kept in a file, because making it takes far longer than reading it, and made anew after a week.
 fn kept(path: &str) -> Result<Picture> {
     if let Some(own) = crate::glyph::own(path) { return Ok(own) }
     let mut name = 0xcbf2_9ce4_8422_2325u64;
     for b in path.to_lowercase().bytes() { name = (name ^ b as u64).wrapping_mul(0x100_0000_01b3) }
     let folder = crate::store::State::folder().join("glyphs");
-    let file = folder.join(format!("{name:016x}-1"));
-    let fresh = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t.as_secs() < 7 * 86400);
+    let file = folder.join(format!("{name:016x}-2"));
+    let age = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map_or(u64::MAX, |t| t.as_secs());
+    // Nothing can be made of some icons. That may only be for now, so it is tried again after a day.
+    if age < 86400 && std::fs::read(&file).is_ok_and(|k| k == NOTHING) { return Err(E_FAIL.into()) }
+    let fresh = age < 7 * 86400;
     let side = crate::glyph::SIDE;
-    if let Some(kept) = fresh.then(|| std::fs::read(&file).ok()).flatten().filter(|k| k.len() == side * side && k.iter().any(|a| *a != 0)) {
+    if let Some(kept) = fresh.then(|| std::fs::read(&file).ok()).flatten().and_then(|k| Some(sealed(&k)?.to_vec())).filter(|k| k.len() == side * side && k.iter().any(|a| *a != 0)) {
         return Ok((side as u32, side as u32, kept.into_iter().flat_map(|a| [a; 4]).collect()));
     }
-    let made = glyph(path)?;
     let _ = std::fs::create_dir_all(&folder);
-    let _ = std::fs::write(&file, made.2.iter().step_by(4).copied().collect::<Vec<u8>>());
+    let made = match glyph(path) { Ok(made) if made.2.iter().any(|a| *a != 0) => made, other => { let _ = std::fs::write(&file, NOTHING); return other } };
+    let _ = std::fs::write(&file, seal(made.2.iter().step_by(4).copied().collect()));
     Ok(made)
 }
+
+/// What a file says instead of a glyph that cannot be made. A file that is empty or cut off after a power cut says nothing of the kind.
+const NOTHING: &[u8] = b"none";
 
 pub fn glyph(path: &str) -> Result<Picture> {
     // Windows lays the icons of Store apps on a plate in its accent colour. Their own files have them without it.
@@ -187,7 +235,7 @@ fn bare(path: &str) -> Result<String> {
 
 fn icon(path: &str, size: i32) -> Result<Picture> { picture(path, size, SIIGBF_ICONONLY) }
 
-fn picture(path: &str, size: i32, kind: SIIGBF) -> Result<Picture> {
+pub fn picture(path: &str, size: i32, kind: SIIGBF) -> Result<Picture> {
     unsafe {
         let name = wide(path);
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(pcw(&name), None)?;
@@ -297,6 +345,15 @@ pub unsafe fn object(v: &VARIANT) -> Result<IDispatch> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_an_icon_is_noticed() {
+        let all = seal((0..200).collect());
+        assert_eq!(sealed(&all).unwrap().len(), 200);
+        let mut torn = all.clone();
+        torn[120..].fill(0);
+        assert!(sealed(&torn).is_none() && sealed(&all[..150]).is_none() && sealed(&[0; 208]).is_none() && sealed(&[]).is_none());
+    }
 
     #[test]
     fn nothing_typed_gets_out_of_its_quotes() {

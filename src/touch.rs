@@ -61,6 +61,7 @@ impl App {
         let scale = self.scale_of(who);
         match what {
             Touch::Down => {
+                self.panel.spins = who == Who::Panel && self.panel.wheel_below(x, y);
                 self.touched += 1;
                 self.by_finger = true;
                 let turn = self.touched;

@@ -3,10 +3,10 @@
 use crate::geo::{path, rect, Rect, Step};
 use crate::store::{Glass, Icons};
 use crate::wall::Scene;
-use std::{cell::RefCell, collections::HashMap, ffi::c_void};
+use std::{cell::{Cell, RefCell}, collections::HashMap, ffi::c_void, rc::Rc};
 use windows::core::{implement, w, Interface, Result, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
-use windows::Win32::Foundation::{BOOL, HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{BOOL, HMODULE, HWND, POINT, RECT};
 use windows::Win32::Graphics::{Direct2D::Common::*, Direct2D::*, Direct3D::*, Direct3D11::*, DirectComposition::*, DirectWrite::*, Dxgi::Common::*, Dxgi::*};
 
 pub type Color = D2D1_COLOR_F;
@@ -65,6 +65,11 @@ fn material(accent: Color, raised: bool, tint: Color) -> Color {
 
 /// The words, their font, style and width, and how many lines they have.
 type Laid = (String, u64, [u32; 5], u32);
+
+/// Words that were laid out, and how much room they take. Asking Windows for that again and again costs more than drawing them.
+struct Line { what: Laid, side: Side, struck: bool, layout: IDWriteTextLayout, room: DWRITE_TEXT_METRICS, used: u32 }
+
+fn mixed(bytes: impl IntoIterator<Item = u8>, from: u64) -> u64 { bytes.into_iter().fold(from, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) }
 
 /// Size, weight, tracking in em and height of a line in em.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,13 +148,27 @@ pub struct Body {
 /// A picture that is drawn anew each time, to be shown and to be seen through glass.
 pub struct Canvas { pub view: ID3D11ShaderResourceView, pub bitmap: ID2D1Bitmap1, pub size: (u32, u32), to: ID3D11RenderTargetView, whole: ID3D11VertexShader }
 
-struct Scratch {
-    texture: ID3D11Texture2D,
+/// Holds words and shapes, but no glass. They are laid over the glass at the end.
+struct Sheet {
     view: ID3D11RenderTargetView,
+    words: ID3D11ShaderResourceView,
     bitmap: ID2D1Bitmap1,
     w: u32,
     h: u32,
 }
+
+/// A pane as it was asked for, with the pixels it can reach.
+struct Drawn { numbers: Pane, cut: RECT, clear: bool, wash: Option<Wash> }
+
+/// All of a layer in the order it is put together: panes of glass, and one sheet over them.
+#[derive(Default)]
+struct Parts { panes: Vec<Drawn>, words: RECT, flat: bool }
+
+/// What a layer needs to get other glass while its words stay as they are.
+struct Kept { asked: std::time::Instant, sheet: Option<Rc<Sheet>>, parts: Parts, at: (f32, f32), clear: bool, accent: Color }
+
+/// How long the words of a layer are kept after its glass was last made anew.
+const KEEP: std::time::Duration = std::time::Duration::from_secs(4);
 
 pub struct Gpu {
     device: ID3D11Device,
@@ -159,6 +178,10 @@ pub struct Gpu {
     numbers: ID3D11Buffer,
     even: ID3D11SamplerState,
     blend: ID3D11BlendState,
+    /// Cuts a pane out of what is there already, and puts one below it.
+    cut: ID3D11BlendState,
+    under: ID3D11BlendState,
+    words: ID3D11PixelShader,
     raster: ID3D11RasterizerState,
     shapes: ID2D1Factory1,
     dc: ID2D1DeviceContext,
@@ -168,7 +191,10 @@ pub struct Gpu {
     loader: IDWriteInMemoryFontFileLoader,
     formats: RefCell<HashMap<(u32, u32, u64), IDWriteTextFormat3>>,
     /// Words that were laid out already. Whatever moves is drawn many times with the same ones.
-    laid: RefCell<HashMap<Laid, IDWriteTextLayout>>,
+    laid: RefCell<HashMap<u64, Line>>,
+    rests: Cell<Option<std::time::Instant>>,
+    /// Goes up with each layer that is drawn, so words nobody asked for lately can go first.
+    turn: Cell<u32>,
     /// The font in use and the ones Yugen brings along. Any other is one of Windows.
     font: RefCell<String>,
     pub own: Vec<String>,
@@ -179,7 +205,9 @@ pub struct Gpu {
     covers: RefCell<HashMap<Laid, Rect>>,
     middles: RefCell<HashMap<(u64, u32), f32>>,
     icons: RefCell<HashMap<usize, ID2D1PathGeometry1>>,
-    scratch: RefCell<Option<Scratch>>,
+    scratch: RefCell<Option<Rc<Sheet>>>,
+    /// Windows hands out the same few pictures again and again to draw layers on.
+    views: RefCell<Vec<(usize, ID3D11RenderTargetView)>>,
     pub desktop: IDCompositionDesktopDevice,
     screen: Option<IDXGIOutput>,
 }
@@ -204,7 +232,8 @@ impl Gpu {
             let _ = dxgi.SetGPUThreadPriority(4);
             let screen = dxgi.GetAdapter().and_then(|a| a.EnumOutputs(0)).ok();
 
-            let (mut corners, mut pane, mut numbers, mut even, mut blend, mut raster) = (None, None, None, None, None, None);
+            let (mut corners, mut pane, mut words, mut numbers, mut even, mut blend, mut cut, mut under, mut raster) = (None, None, None, None, None, None, None, None, None);
+            device.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/words.cso")), None, Some(&mut words))?;
             device.CreateVertexShader(include_bytes!(concat!(env!("OUT_DIR"), "/corners.cso")), None, Some(&mut corners))?;
             device.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/pane.cso")), None, Some(&mut pane))?;
             device.CreateBuffer(&D3D11_BUFFER_DESC {
@@ -232,6 +261,11 @@ impl Gpu {
                 RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
             };
             device.CreateBlendState(&over, Some(&mut blend))?;
+            (over.RenderTarget[0].SrcBlend, over.RenderTarget[0].SrcBlendAlpha) = (D3D11_BLEND_ZERO, D3D11_BLEND_ZERO);
+            device.CreateBlendState(&over, Some(&mut cut))?;
+            (over.RenderTarget[0].SrcBlend, over.RenderTarget[0].SrcBlendAlpha) = (D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_INV_DEST_ALPHA);
+            (over.RenderTarget[0].DestBlend, over.RenderTarget[0].DestBlendAlpha) = (D3D11_BLEND_ONE, D3D11_BLEND_ONE);
+            device.CreateBlendState(&over, Some(&mut under))?;
             device.CreateRasterizerState(&D3D11_RASTERIZER_DESC {
                 FillMode: D3D11_FILL_SOLID,
                 CullMode: D3D11_CULL_NONE,
@@ -259,9 +293,16 @@ impl Gpu {
                 numbers: numbers.unwrap(),
                 even: even.unwrap(),
                 blend: blend.unwrap(),
+                cut: cut.unwrap(),
+                under: under.unwrap(),
+                words: words.unwrap(),
+                views: Default::default(),
                 raster: raster.unwrap(),
                 formats: Default::default(),
                 laid: Default::default(),
+                turn: Default::default(),
+                // What starting needed goes as well.
+                rests: Cell::new(Some(std::time::Instant::now() + std::time::Duration::from_secs(15))),
                 own: families(&fonts),
                 added,
                 known: Default::default(),
@@ -278,7 +319,12 @@ impl Gpu {
     /// True once the graphics chip was reset or taken away. Then everything has to be made again.
     pub fn lost(&self) -> bool { unsafe { self.device.GetDeviceRemovedReason().is_err() } }
 
-    pub fn commit(&self) { unsafe { let _ = self.desktop.Commit(); } }
+    /// Shows what changed since the last time, if anything did.
+    pub fn commit(&self) -> bool {
+        let changed = CHANGED.take();
+        if changed { unsafe { let _ = self.desktop.Commit(); } }
+        changed
+    }
 
     /// Waits for the screen to show the next picture. Waiting for Windows instead can take a tenth of a second while it brings up
     /// another window, although it goes on showing pictures meanwhile.
@@ -296,9 +342,21 @@ impl Gpu {
         (s.currentTime - s.lastFrameTime) as f64 / s.timeFrequency.max(1) as f64 * 1e3
     }
 
-    /// Gives back memory that is only kept to be quick.
-    pub fn rest(&self) {
+    /// Something large was closed. What is only kept to be quick goes too, unless it is opened again soon.
+    pub fn rest(&self) { self.rests.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(15))) }
+
+    /// Gives back memory once it is time for that, and says how long until then.
+    pub fn calm(&self) -> std::time::Duration {
+        let Some(due) = self.rests.get() else { return std::time::Duration::MAX };
+        let left = due.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { self.rests.set(None); self.give_back(); return std::time::Duration::MAX }
+        left
+    }
+
+    fn give_back(&self) {
+        crate::wall::no_spare();
         *self.scratch.borrow_mut() = None;
+        self.views.borrow_mut().clear();
         self.laid.borrow_mut().clear();
         self.covers.borrow_mut().clear();
         unsafe {
@@ -326,6 +384,38 @@ impl Gpu {
             }, Some(&D3D11_SUBRESOURCE_DATA { pSysMem: pixels.as_ptr() as *const c_void, SysMemPitch: w * 4, SysMemSlicePitch: 0 }), Some(&mut texture))?;
             self.device.CreateShaderResourceView(texture.as_ref().unwrap(), None, Some(&mut view))?;
             Ok(view.unwrap())
+        }
+    }
+
+    /// The same for a picture that is another one all the time. If the one from [before] has this size it is filled anew.
+    pub fn moving_picture(&self, before: Option<ID3D11ShaderResourceView>, w: u32, h: u32, pixels: &[u8]) -> Result<ID3D11ShaderResourceView> {
+        unsafe {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w, Height: h, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DYNAMIC, BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32, ..Default::default()
+            };
+            let old = before.and_then(|v| {
+                let texture = v.GetResource().ok()?.cast::<ID3D11Texture2D>().ok()?;
+                let mut is = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut is);
+                (is == desc).then_some((texture, v))
+            });
+            let (texture, view) = match old {
+                Some(o) => o,
+                None => {
+                    let (mut texture, mut view) = (None, None);
+                    self.device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+                    let texture: ID3D11Texture2D = texture.unwrap();
+                    self.device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+                    (texture, view.unwrap())
+                }
+            };
+            let mut to = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(&texture, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut to))?;
+            let line = w as usize * 4;
+            for (y, from) in pixels.chunks_exact(line).take(h as usize).enumerate() { std::ptr::copy_nonoverlapping(from.as_ptr(), (to.pData as *mut u8).add(y * to.RowPitch as usize), line) }
+            self.context.Unmap(&texture, 0);
+            Ok(view)
         }
     }
 
@@ -385,31 +475,25 @@ impl Gpu {
         }
     }
 
-    fn scratch(&self, w: u32, h: u32) -> Result<()> {
-        let mut scratch = self.scratch.borrow_mut();
-        let (mut nw, mut nh) = (w, h);
-        if let Some(s) = &*scratch {
-            if s.w >= w && s.h >= h { return Ok(()) }
-            (nw, nh) = (nw.max(s.w), nh.max(s.h));
-        }
-        *scratch = None;
+    fn sheet(&self, w: u32, h: u32) -> Result<Rc<Sheet>> {
         unsafe {
             self.dc.SetTarget(None);
-            let (mut texture, mut view) = (None, None);
+            let (mut texture, mut view, mut words) = (None, None, None);
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: nw,
-                Height: nh,
+                Width: w,
+                Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
                 ..Default::default()
             };
             self.device.CreateTexture2D(&desc, None, Some(&mut texture))?;
             let texture: ID3D11Texture2D = texture.unwrap();
             self.device.CreateRenderTargetView(&texture, None, Some(&mut view))?;
+            self.device.CreateShaderResourceView(&texture, None, Some(&mut words))?;
             let bitmap = self.dc.CreateBitmapFromDxgiSurface(&texture.cast::<IDXGISurface>()?, Some(&D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
                 dpiX: 96.0,
@@ -417,38 +501,166 @@ impl Gpu {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: std::mem::ManuallyDrop::new(None),
             }))?;
-            *scratch = Some(Scratch { texture, view: view.unwrap(), bitmap, w: nw, h: nh });
+            Ok(Rc::new(Sheet { view: view.unwrap(), words: words.unwrap(), bitmap, w, h }))
+        }
+    }
+
+    /// The sheet that all layers share, at least this large.
+    fn shared_sheet(&self, w: u32, h: u32) -> Result<Rc<Sheet>> {
+        let mut scratch = self.scratch.borrow_mut();
+        let (mut nw, mut nh) = (w, h);
+        if let Some(s) = &*scratch {
+            if s.w >= w && s.h >= h { return Ok(s.clone()) }
+            (nw, nh) = (nw.max(s.w), nh.max(s.h));
+        }
+        *scratch = None;
+        let made = self.sheet(nw, nh)?;
+        *scratch = Some(made.clone());
+        Ok(made)
+    }
+
+    fn wipe(&self, view: &ID3D11RenderTargetView, area: RECT) -> Result<()> { unsafe { self.context.cast::<ID3D11DeviceContext1>()?.ClearView(view, &[0.0; 4], Some(&[area])) } Ok(()) }
+
+    /// Everything that panes and sheets have in common. The top left corner of the layer lies at [offset].
+    fn ready(&self, view: &ID3D11RenderTargetView, offset: POINT, (w, h): (u32, u32), blend: &ID3D11BlendState) {
+        unsafe {
+            let c = &self.context;
+            c.IASetInputLayout(None);
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetShader(&self.corners, None);
+            c.GSSetShader(None, None);
+            c.PSSetShader(&self.pane, None);
+            c.PSSetConstantBuffers(0, Some(&[Some(self.numbers.clone())]));
+            c.PSSetSamplers(0, Some(&[Some(self.even.clone())]));
+            c.OMSetBlendState(blend, None, u32::MAX);
+            c.OMSetDepthStencilState(None, 0);
+            c.OMSetRenderTargets(Some(&[Some(view.clone())]), None);
+            c.RSSetState(&self.raster);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: offset.x as f32, TopLeftY: offset.y as f32, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
+        }
+    }
+
+    fn lay_pane(&self, d: &Drawn, scene: &Scene, offset: POINT) {
+        let mut numbers = d.numbers;
+        numbers.shift = [numbers.shift[0] - offset.x as f32, numbers.shift[1] - offset.y as f32];
+        (numbers.origin, numbers.screen, numbers.dim) = ([scene.area.x, scene.area.y], [scene.area.w, scene.area.h], scene.dim);
+        let picture = if d.clear { &scene.clear } else { &scene.frost };
+        unsafe {
+            let c = &self.context;
+            c.UpdateSubresource(&self.numbers, 0, None, &numbers as *const Pane as *const c_void, 0, 0);
+            c.PSSetShaderResources(0, Some(&[picture.clone(), scene.frost.clone(), d.wash.as_ref().and_then(|w| w.now.clone()), d.wash.as_ref().and_then(|w| w.old.clone())]));
+            c.RSSetScissorRects(Some(&[RECT { left: d.cut.left + offset.x, top: d.cut.top + offset.y, right: d.cut.right + offset.x, bottom: d.cut.bottom + offset.y }]));
+            c.Draw(3, 0);
+        }
+    }
+
+    /// Puts a layer together on [view], where its top left corner is at [offset].
+    fn together(&self, view: &ID3D11RenderTargetView, offset: POINT, size: (u32, u32), sheet: &Sheet, parts: &Parts, scene: &Scene) -> Result<()> {
+        self.wipe(view, RECT { left: offset.x, top: offset.y, right: offset.x + size.0 as i32, bottom: offset.y + size.1 as i32 })?;
+        self.ready(view, offset, size, &self.blend);
+        for d in &parts.panes { self.lay_pane(d, scene, offset) }
+        unsafe {
+            let (c, r) = (&self.context, parts.words);
+            if r.right > r.left && r.bottom > r.top {
+                let numbers = Pane { shift: [-offset.x as f32, -offset.y as f32], ..Default::default() };
+                c.UpdateSubresource(&self.numbers, 0, None, &numbers as *const Pane as *const c_void, 0, 0);
+                c.PSSetShader(&self.words, None);
+                c.PSSetShaderResources(0, Some(&[Some(sheet.words.clone())]));
+                c.RSSetScissorRects(Some(&[RECT { left: r.left + offset.x, top: r.top + offset.y, right: r.right + offset.x, bottom: r.bottom + offset.y }]));
+                c.Draw(3, 0);
+            }
+            c.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            c.OMSetRenderTargets(None, None);
         }
         Ok(())
+    }
+
+    /// Draws the words of something, and notes its panes.
+    #[allow(clippy::too_many_arguments)]
+    fn work(&self, sheet: &Sheet, w: u32, h: u32, at: (f32, f32), scale: f32, scene: &Scene, draw: impl FnOnce(&mut Painter)) -> Result<Parts> {
+        self.wipe(&sheet.view, RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 })?;
+        unsafe {
+            self.dc.SetTarget(&sheet.bitmap);
+            self.dc.BeginDraw();
+            let mut painter = Painter {
+                gpu: self, scene, view: &sheet.view, extent: (w, h), at, scale, x: 0.0, y: 0.0, zoom: 1.0, fade: 1.0, line: 1.0, upper: None, bright: false, wash: None, kind: None, ink: None, mute: false, clip: None,
+                panes: Vec::new(), marks: Default::default(), flat: false,
+            };
+            painter.place();
+            draw(&mut painter);
+            let (panes, flat) = (std::mem::take(&mut painter.panes), painter.flat);
+            let all = painter.marks.borrow().iter().copied().reduce(crate::drop::union).unwrap_or_default();
+            self.dc.EndDraw(None, None)?;
+            let words = RECT { left: all.x.max(0.0) as i32, top: all.y.max(0.0) as i32, right: all.right().ceil().min(w as f32) as i32, bottom: all.bottom().ceil().min(h as f32) as i32 };
+            Ok(Parts { panes, words, flat })
+        }
+    }
+
+    /// Lets Windows show a layer the way it is put together now.
+    fn show(&self, layer: &mut Layer, size: (u32, u32), sheet: &Sheet, parts: &Parts, scene: &Scene) -> Result<()> {
+        unsafe {
+            if layer.surface.is_none() || layer.size != size {
+                let surface = self.desktop.CreateSurface(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+                layer.visual.SetContent(&surface)?;
+                layer.surface = Some(surface);
+                layer.size = size;
+            }
+            CHANGED.set(true);
+            let surface = layer.surface.as_ref().unwrap();
+            let mut offset = Default::default();
+            let target: ID3D11Texture2D = surface.BeginDraw(None, &mut offset)?;
+            let done = self.view_of(&target).and_then(|v| self.together(&v, offset, size, sheet, parts, scene));
+            surface.EndDraw()?;
+            done
+        }
+    }
+
+    fn view_of(&self, target: &ID3D11Texture2D) -> Result<ID3D11RenderTargetView> {
+        let (key, mut views) = (target.as_raw() as usize, self.views.borrow_mut());
+        if let Some(i) = views.iter().position(|v| v.0 == key) { return Ok(views[i].1.clone()) }
+        let mut view = None;
+        unsafe { self.device.CreateRenderTargetView(target, None, Some(&mut view))? }
+        let view: ID3D11RenderTargetView = view.unwrap();
+        // Each of them keeps its picture in memory.
+        if views.len() >= 6 { views.remove(0); }
+        views.push((key, view.clone()));
+        Ok(view)
+    }
+
+    /// Only the glass of a layer is out of date, because of what lies behind it or because it moved [to] another place. False when
+    /// all of it has to be drawn again, and from then on it can do this.
+    pub fn glaze(&self, layer: &mut Layer, scene: &Scene, to: Option<(f32, f32)>) -> bool {
+        let Some(mut k) = layer.kept.take() else {
+            layer.kept = Some(Kept { asked: std::time::Instant::now(), sheet: None, parts: Parts::default(), at: (0.0, 0.0), clear: false, accent: NONE });
+            return false;
+        };
+        if let Some(to) = to {
+            let by = [to.0 - k.at.0, to.1 - k.at.1];
+            k.at = to;
+            for p in &mut k.parts.panes { let n = &mut p.numbers; for v in [&mut n.at, &mut n.shift, &mut n.at2] { for i in 0..2 { v[i] += by[i] } } }
+        }
+        k.asked = std::time::Instant::now();
+        // Without any glass in it nothing looks different.
+        if k.sheet.is_some() && !k.parts.flat && k.parts.panes.is_empty() { layer.kept = Some(k); return true }
+        let same = !k.parts.flat && k.clear == scene.clear.is_some() && k.accent == scene.accent && scene.frost.is_some() && layer.surface.is_some();
+        let done = same && k.sheet.as_ref().is_some_and(|s| self.show(layer, layer.size, s, &k.parts, scene).is_ok());
+        layer.kept = Some(k);
+        done
     }
 
     /// Draws a layer again. [w] and [h] are pixels, [at] is its place on the screen in pixels and [scale] the size of one dp.
     pub fn paint(&self, layer: &mut Layer, w: u32, h: u32, at: (f32, f32), scale: f32, scene: &Scene, draw: impl FnOnce(&mut Painter)) -> Result<()> {
         let (w, h) = (w.max(1), h.max(1));
-        self.scratch(w, h)?;
-        let scratch = self.scratch.borrow();
-        let scratch = scratch.as_ref().unwrap();
-        unsafe {
-            if layer.surface.is_none() || layer.size != (w, h) {
-                let surface = self.desktop.CreateSurface(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
-                layer.visual.SetContent(&surface)?;
-                layer.surface = Some(surface);
-                layer.size = (w, h);
-            }
-            self.context.ClearRenderTargetView(&scratch.view, &[0.0; 4]);
-            self.dc.SetTarget(&scratch.bitmap);
-            self.dc.BeginDraw();
-            let mut painter = Painter { gpu: self, scene, view: &scratch.view, extent: (w, h), at, scale, x: 0.0, y: 0.0, zoom: 1.0, fade: 1.0, line: 1.0, upper: None, bright: false, wash: None, kind: None, ink: None, mute: false, clip: None };
-            painter.place();
-            draw(&mut painter);
-            self.dc.EndDraw(None, None)?;
-            let surface = layer.surface.as_ref().unwrap();
-            let mut offset = Default::default();
-            let target: ID3D11Texture2D = surface.BeginDraw(None, &mut offset)?;
-            let part = D3D11_BOX { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-            self.context.CopySubresourceRegion(&target, 0, offset.x as u32, offset.y as u32, 0, &scratch.texture, 0, Some(&part));
-            surface.EndDraw()?;
-        }
+        CHANGED.set(true);
+        self.turn.set(self.turn.get().wrapping_add(1));
+        let kept = layer.kept.take().filter(|k| k.asked.elapsed() < KEEP);
+        let sheet = match &kept {
+            Some(k) => match &k.sheet { Some(s) if (s.w, s.h) == (w, h) => s.clone(), _ => self.sheet(w, h)? },
+            None => self.shared_sheet(w, h)?,
+        };
+        let parts = self.work(&sheet, w, h, at, scale, scene, draw)?;
+        self.show(layer, (w, h), &sheet, &parts, scene)?;
+        if let Some(k) = kept { layer.kept = Some(Kept { asked: k.asked, sheet: Some(sheet), parts, at, clear: scene.clear.is_some(), accent: scene.accent }) }
         Ok(())
     }
 
@@ -467,13 +679,9 @@ impl Gpu {
                 pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED }, dpiX: 96.0, dpiY: 96.0,
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET, colorContext: std::mem::ManuallyDrop::new(None),
             }))?;
-            self.context.ClearRenderTargetView(&view, &[0.0; 4]);
-            self.dc.SetTarget(&bitmap);
-            self.dc.BeginDraw();
-            let mut painter = Painter { gpu: self, scene, view: &view, extent: (w, h), at: (0.0, 0.0), scale, x: 0.0, y: 0.0, zoom: 1.0, fade: 1.0, line: 1.0, upper: None, bright: false, wash: None, kind: None, ink: None, mute: false, clip: None };
-            painter.place();
-            draw(&mut painter);
-            self.dc.EndDraw(None, None)?;
+            let sheet = self.shared_sheet(w, h)?;
+            let parts = self.work(&sheet, w, h, (0.0, 0.0), scale, scene, draw)?;
+            self.together(&view, POINT::default(), (w, h), &sheet, &parts, scene)?;
             self.dc.SetTarget(None);
             Ok(bitmap)
         }
@@ -526,15 +734,31 @@ impl Gpu {
         names
     }
 
-    pub fn layout(&self, text: &str, style: Style, wide: f32, lines: u32) -> Result<IDWriteTextLayout> {
+    pub fn layout(&self, text: &str, style: Style, wide: f32, lines: u32) -> Result<IDWriteTextLayout> { self.line(text, style, wide, lines, Side::Left, false).map(|l| l.0) }
+
+    fn line(&self, text: &str, style: Style, wide: f32, lines: u32, side: Side, struck: bool) -> Result<(IDWriteTextLayout, DWRITE_TEXT_METRICS)> {
         let font = self.font.borrow().bytes().fold(5381u64, |h, b| h.wrapping_mul(33) ^ b as u64);
-        let key = (text.to_string(), font, [style.0, style.1, style.2, style.3, wide].map(f32::to_bits), lines);
-        if let Some(found) = self.laid.borrow().get(&key) { return Ok(found.clone()) }
-        let made = self.lay(text, style, wide, lines)?;
+        let how = [style.0, style.1, style.2, style.3, wide].map(f32::to_bits);
+        let key = mixed(how.iter().flat_map(|n| n.to_le_bytes()).chain([lines as u8, side as u8, struck as u8]).chain(text.bytes()), font);
+        if let Some(l) = self.laid.borrow_mut().get_mut(&key).filter(|l| l.what.0 == text && (l.what.1, l.what.2, l.what.3, l.side, l.struck) == (font, how, lines, side, struck)) {
+            l.used = self.turn.get();
+            return Ok((l.layout.clone(), l.room));
+        }
+        let layout = self.lay(text, style, wide, lines)?;
+        let mut room = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            layout.SetTextAlignment(match side { Side::Left => DWRITE_TEXT_ALIGNMENT_LEADING, Side::Middle => DWRITE_TEXT_ALIGNMENT_CENTER, Side::Right => DWRITE_TEXT_ALIGNMENT_TRAILING })?;
+            if struck { layout.SetStrikethrough(BOOL(1), DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX })? }
+            layout.GetMetrics(&mut room)?;
+        }
         let mut laid = self.laid.borrow_mut();
-        if laid.len() >= 200 { laid.clear() }
-        laid.insert(key, made.clone());
-        Ok(made)
+        if laid.len() >= 400 {
+            let now = self.turn.get();
+            laid.retain(|_, l| now.wrapping_sub(l.used) < 40);
+            if laid.len() >= 400 { laid.clear() }
+        }
+        laid.insert(key, Line { what: (text.to_string(), font, how, lines), side, struck, layout: layout.clone(), room, used: self.turn.get() });
+        Ok((layout, room))
     }
 
     fn lay(&self, text: &str, style: Style, wide: f32, lines: u32) -> Result<IDWriteTextLayout> {
@@ -581,7 +805,6 @@ impl Gpu {
         let key = (text.to_string(), font, [style.0, style.1, style.2, style.3, wide].map(f32::to_bits), lines);
         if let Some(found) = self.covers.borrow().get(&key) { return *found }
         let found = self.layout(text, style, wide, lines).and_then(|l| unsafe {
-            let _ = l.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
             let (o, w, h) = (l.GetOverhangMetrics()?, l.GetMaxWidth(), l.GetMaxHeight());
             Ok(rect(-o.left, -o.top, w + o.right + o.left, h + o.bottom + o.top))
         });
@@ -595,12 +818,8 @@ impl Gpu {
 
     /// How much room a text takes.
     pub fn measure(&self, text: &str, style: Style, wide: f32, lines: u32) -> (f32, f32) {
-        let mut m = DWRITE_TEXT_METRICS::default();
-        match self.layout(text, style, wide, lines) {
-            Ok(layout) => unsafe {
-                let _ = layout.GetMetrics(&mut m);
-                (m.widthIncludingTrailingWhitespace.min(wide), style.high() * m.lineCount.min(lines).max(1) as f32)
-            },
+        match self.line(text, style, wide, lines, Side::Left, false) {
+            Ok((_, m)) => (m.widthIncludingTrailingWhitespace.min(wide), style.high() * m.lineCount.min(lines).max(1) as f32),
             Err(_) => (0.0, style.high()),
         }
     }
@@ -745,11 +964,26 @@ fn families(all: &IDWriteFontCollection2) -> Vec<String> {
     }
 }
 
+thread_local!(static CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
+
 /// Something drawn once that Windows then moves around by itself.
 pub struct Layer {
     pub visual: IDCompositionVisual2,
     surface: Option<IDCompositionSurface>,
     size: (u32, u32),
+    kept: Option<Kept>,
+    /// What Windows was told already. Telling it again would make it put the whole window together once more.
+    told: Told,
+}
+
+#[derive(Default)]
+struct Told { place: Cell<Option<(f32, f32)>>, clip: Cell<Option<Rect>>, scale: Cell<Option<[f32; 4]>>, fade: Cell<Option<f32>> }
+
+/// Whether this is something new, and then it has to be shown.
+fn news<T: PartialEq + Copy>(told: &Cell<Option<T>>, now: T) -> bool {
+    let new = told.replace(Some(now)) != Some(now);
+    if new { CHANGED.set(true) }
+    new
 }
 
 impl Layer {
@@ -758,11 +992,13 @@ impl Layer {
             let visual = gpu.desktop.CreateVisual()?;
             // The last one added lies on top.
             parent.AddVisual(&visual, false, None)?;
-            Ok(Layer { visual, surface: None, size: (0, 0) })
+            CHANGED.set(true);
+            Ok(Layer { visual, surface: None, size: (0, 0), kept: None, told: Told::default() })
         }
     }
 
     pub fn put(&self, x: f32, y: f32) {
+        if !news(&self.told.place, (x, y)) { return }
         unsafe {
             let _ = self.visual.SetOffsetX2(x);
             let _ = self.visual.SetOffsetY2(y);
@@ -772,12 +1008,14 @@ impl Layer {
     /// Shows only what lies in this part of the layer, or all of it.
     pub fn clip(&self, to: Option<Rect>) {
         let r = to.unwrap_or(rect(-1e5, -1e5, 2e5, 2e5));
+        if !news(&self.told.clip, r) { return }
         unsafe { let _ = self.visual.SetClip2(&D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() }); }
     }
 
     /// Grows or shrinks around the point [cx], [cy] of the layer.
     pub fn scale(&self, sx: f32, sy: f32, cx: f32, cy: f32) {
         let m = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: cx * (1.0 - sx), M32: cy * (1.0 - sy) };
+        if !news(&self.told.scale, [m.M11, m.M22, m.M31, m.M32]) { return }
         unsafe {
             let _ = self.visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
             let _ = self.visual.SetTransform2(&m);
@@ -786,6 +1024,8 @@ impl Layer {
 
     /// Stretches and shrinks for ever around [middle], so many times a second and from an angle on. Windows does that by itself.
     pub fn sway(&self, gpu: &Gpu, how: Option<(f32, f32)>, middle: f32) {
+        self.told.scale.set(None);
+        CHANGED.set(true);
         let _ = || -> Result<()> { unsafe {
             let t = gpu.desktop.CreateScaleTransform()?;
             t.SetScaleX2(1.0)?;
@@ -800,10 +1040,12 @@ impl Layer {
     }
 
     pub fn fade(&self, gpu: &Gpu, alpha: f32) {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if !news(&self.told.fade, alpha) { return }
         unsafe {
-            if let Ok(v) = self.visual.cast::<IDCompositionVisual3>() { let _ = v.SetOpacity2(alpha.clamp(0.0, 1.0)); }
+            if let Ok(v) = self.visual.cast::<IDCompositionVisual3>() { let _ = v.SetOpacity2(alpha); }
             else if let Ok(e) = gpu.desktop.CreateEffectGroup() {
-                let _ = e.SetOpacity2(alpha.clamp(0.0, 1.0));
+                let _ = e.SetOpacity2(alpha);
                 let _ = self.visual.SetEffect(&e);
             }
         }
@@ -811,12 +1053,14 @@ impl Layer {
 
     /// Shows nothing until it is painted again.
     pub fn clear(&mut self) {
+        if self.surface.is_none() { return }
+        CHANGED.set(true);
         unsafe { let _ = self.visual.SetContent(None); }
-        self.surface = None;
+        (self.surface, self.kept) = (None, None);
         self.size = (0, 0);
     }
 
-    pub fn remove(&self, parent: &IDCompositionVisual2) { unsafe { let _ = parent.RemoveVisual(&self.visual); } }
+    pub fn remove(&self, parent: &IDCompositionVisual2) { CHANGED.set(true); unsafe { let _ = parent.RemoveVisual(&self.visual); } }
 }
 
 /// The bottom layer of a window.
@@ -825,6 +1069,7 @@ pub fn root(gpu: &Gpu, window: HWND) -> Result<(IDCompositionTarget, IDCompositi
         let target = gpu.desktop.CreateTargetForHwnd(window, true)?;
         let visual = gpu.desktop.CreateVisual()?;
         target.SetRoot(&visual)?;
+        CHANGED.set(true);
         Ok((target, visual))
     }
 }
@@ -855,6 +1100,11 @@ pub struct Painter<'a> {
     /// Nothing is drawn, because it could not be seen. Things to click are still found.
     pub mute: bool,
     clip: Option<Rect>,
+    panes: Vec<Drawn>,
+    /// Where something was drawn on the sheet, in pixels.
+    marks: RefCell<Vec<Rect>>,
+    /// The glass is part of the sheet itself.
+    flat: bool,
 }
 
 impl Painter<'_> {
@@ -867,6 +1117,16 @@ impl Painter<'_> {
     fn pixels(&self, r: Rect) -> Rect {
         let s = self.scale * self.zoom;
         rect(r.x * s + self.x * self.scale, r.y * s + self.y * self.scale, r.w * s, r.h * s)
+    }
+
+    /// Remembers that something was drawn here. More than it really covers does no harm.
+    fn mark(&self, r: Rect) {
+        let mut r = self.pixels(r).inset(-1.5);
+        if let Some(c) = self.clip { r = meet(r, c) }
+        r = meet(r, rect(0.0, 0.0, self.extent.0 as f32, self.extent.1 as f32));
+        if r.w <= 0.0 || r.h <= 0.0 { return }
+        let mut marks = self.marks.borrow_mut();
+        if marks.len() < 96 { marks.push(r) } else { let last = marks.pop().unwrap(); marks.push(crate::drop::union(last, r)) }
     }
 
     /// Draws something smaller or larger, around its middle.
@@ -954,9 +1214,8 @@ impl Painter<'_> {
         let least2 = on2.w.min(on2.h);
         let least = on.w.min(on.h);
         let dp = self.scale;
-        let Some(picture) = self.scene.clear.as_ref().filter(|_| kind == Glass::Liquid).or(self.scene.frost.as_ref()) else {
-            return self.fill(r, radius, if tint.a > 0.0 { alpha(tint, 1.0) } else { rgb(0x1C2430, 1.0) });
-        };
+        let clear = kind == Glass::Liquid && self.scene.clear.is_some();
+        if !clear && self.scene.frost.is_none() { return self.fill(r, radius, if tint.a > 0.0 { alpha(tint, 1.0) } else { rgb(0x1C2430, 1.0) }) }
         let numbers = Pane {
             at: [on.x + self.at.0, on.y + self.at.1],
             size: [on.w, on.h],
@@ -990,44 +1249,52 @@ impl Painter<'_> {
             washed: self.wash.as_ref().map_or([0.0; 2], |w| [if w.now.is_some() { w.how[0] } else { 0.0 }, if w.old.is_some() { w.how[1] } else { 0.0 }]),
             side: self.upper.map_or([0.0; 2], |u| [u.0, u.1]),
         };
-        unsafe {
-            let g = self.gpu;
-            let _ = g.dc.Flush(None, None);
-            let c = &g.context;
-            c.UpdateSubresource(&g.numbers, 0, None, &numbers as *const Pane as *const c_void, 0, 0);
-            c.IASetInputLayout(None);
-            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            c.VSSetShader(&g.corners, None);
-            c.GSSetShader(None, None);
-            c.PSSetShader(&g.pane, None);
-            c.PSSetConstantBuffers(0, Some(&[Some(g.numbers.clone())]));
-            c.PSSetShaderResources(0, Some(&[Some(picture.clone()), self.scene.frost.clone(), self.wash.as_ref().and_then(|w| w.now.clone()), self.wash.as_ref().and_then(|w| w.old.clone())]));
-            c.PSSetSamplers(0, Some(&[Some(g.even.clone())]));
-            c.OMSetBlendState(&g.blend, None, u32::MAX);
-            c.OMSetDepthStencilState(None, 0);
-            c.OMSetRenderTargets(Some(&[Some(self.view.clone())]), None);
-            c.RSSetState(&g.raster);
-            c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: self.extent.0 as f32, Height: self.extent.1 as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
-            // Only the pane itself is worked out, and nothing outside of a list that scrolls.
-            let mut cut = rect(on.x - 1.0, on.y - 1.0, on.w + 2.0, on.h + 2.0);
-            if melt > 0.0 { cut = crate::drop::union(on, on2).inset(-melt / 2.0 - 1.0) }
-            if let Some(k) = self.clip {
-                let (x, y) = (cut.x.max(k.x), cut.y.max(k.y));
-                cut = rect(x, y, (cut.right().min(k.right()) - x).max(0.0), (cut.bottom().min(k.bottom()) - y).max(0.0));
+        // Only the pane itself is worked out, and nothing outside of a list that scrolls.
+        let mut cut = rect(on.x - 1.0, on.y - 1.0, on.w + 2.0, on.h + 2.0);
+        if melt > 0.0 { cut = crate::drop::union(on, on2).inset(-melt / 2.0 - 1.0) }
+        if let Some(k) = self.clip { cut = meet(cut, k) }
+        let pane = Drawn {
+            numbers, clear, wash: self.wash.clone(),
+            cut: RECT { left: cut.x.max(0.0) as i32, top: cut.y.max(0.0) as i32, right: cut.right().ceil().min(self.extent.0 as f32) as i32, bottom: cut.bottom().ceil().min(self.extent.1 as f32) as i32 },
+        };
+        if pane.cut.right <= pane.cut.left || pane.cut.bottom <= pane.cut.top { return }
+        let over = self.flat || self.marks.borrow().iter().any(|m| { let r = meet(*m, cut); r.w > 0.0 && r.h > 0.0 });
+        if !over { return self.panes.push(pane) }
+        // Something is drawn here already, and this pane has to lie on top of it.
+        let g = self.gpu;
+        if !self.flat && self.fade >= 0.999 && melt == 0.0 {
+            unsafe {
+                g.brush.SetColor(&NONE);
+                g.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
+                g.dc.FillRoundedRectangle(&rounded(r, radius), &g.brush);
+                g.dc.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
             }
-            c.RSSetScissorRects(Some(&[RECT { left: cut.x.max(0.0) as i32, top: cut.y.max(0.0) as i32, right: cut.right().ceil() as i32, bottom: cut.bottom().ceil() as i32 }]));
-            c.Draw(3, 0);
-            c.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            return self.panes.push(pane);
         }
+        let none = POINT::default();
+        unsafe { let _ = g.dc.Flush(None, None); }
+        if !self.flat && self.fade < 0.999 {
+            // What lies below shows through it, so from here on glass and words have to be drawn in their order.
+            g.ready(self.view, none, self.extent, &g.under);
+            for d in self.panes.drain(..).rev() { g.lay_pane(&d, self.scene, none) }
+            self.flat = true;
+            *self.marks.borrow_mut() = vec![rect(0.0, 0.0, self.extent.0 as f32, self.extent.1 as f32)];
+        }
+        g.ready(self.view, none, self.extent, if self.flat { &g.blend } else { &g.cut });
+        g.lay_pane(&pane, self.scene, none);
+        unsafe { g.context.PSSetShaderResources(0, Some(&[None, None, None, None])) }
+        if !self.flat { self.panes.push(pane) }
     }
 
     pub fn fill(&self, r: Rect, radius: f32, c: Color) {
-        if self.mute { return }
+        if self.mute || c.a <= 0.0 { return }
+        self.mark(r);
         unsafe { self.gpu.dc.FillRoundedRectangle(&rounded(r, radius), self.color(c)) }
     }
 
     pub fn frame(&self, r: Rect, radius: f32, c: Color, thick: f32) {
         if self.mute { return }
+        self.mark(r);
         unsafe { self.gpu.dc.DrawRoundedRectangle(&rounded(r.inset(thick / 2.0), radius - thick / 2.0), self.color(c), thick, None) }
     }
 
@@ -1043,12 +1310,14 @@ impl Painter<'_> {
     /// Fills a rounded pane with colours that run into each other, on the way from one point to another.
     pub fn wash(&self, r: Rect, radius: f32, from: (f32, f32), to: (f32, f32), stops: &[(f32, Color)]) {
         if self.mute { return }
+        self.mark(r);
         if let Ok(brush) = self.gradient(from, to, stops) { unsafe { self.gpu.dc.FillRoundedRectangle(&rounded(r, radius), &brush) } }
     }
 
     /// A line around a pane whose light changes from its top left to its bottom right.
     pub fn rim(&self, r: Rect, radius: f32, stops: &[(f32, Color)], thick: f32) {
         if self.mute { return }
+        self.mark(r);
         if let Ok(brush) = self.gradient((r.x, r.y), (r.right(), r.bottom()), stops) { unsafe { self.gpu.dc.DrawRoundedRectangle(&rounded(r.inset(thick / 2.0), radius - thick / 2.0), &brush, thick, None) } }
     }
 
@@ -1094,11 +1363,13 @@ impl Painter<'_> {
 
     pub fn disc(&self, x: f32, y: f32, r: f32, c: Color) {
         if self.mute { return }
+        self.mark(rect(x - r, y - r, 2.0 * r, 2.0 * r));
         unsafe { self.gpu.dc.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r, radiusY: r }, self.color(c)) }
     }
 
     pub fn ring(&self, x: f32, y: f32, r: f32, c: Color, thick: f32) {
         if self.mute { return }
+        self.mark(rect(x - r, y - r, 2.0 * r, 2.0 * r));
         unsafe { self.gpu.dc.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x, y }, radiusX: r - thick / 2.0, radiusY: r - thick / 2.0 }, self.color(c), thick, None) }
     }
 
@@ -1107,6 +1378,8 @@ impl Painter<'_> {
         if self.mute { return }
         unsafe {
             let Ok(shape) = self.gpu.geometry(steps) else { return };
+            let b = shape.GetBounds(None).unwrap_or_default();
+            if b.right >= b.left { self.mark(rect(b.left, b.top, b.right - b.left, b.bottom - b.top)) }
             let Some((r, radius)) = inside else { return self.gpu.dc.FillGeometry(&shape, self.color(c), None) };
             let cut = || -> Result<ID2D1PathGeometry1> {
                 let pane = self.gpu.shapes.CreateRoundedRectangleGeometry(&rounded(r, radius))?;
@@ -1137,6 +1410,7 @@ impl Painter<'_> {
             self.gpu.icons.borrow_mut().insert(key, made.clone());
             Some(made)
         }) else { return };
+        self.mark(rect(x, y, size, size));
         let s = self.scale * self.zoom;
         let k = s * size / 24.0;
         unsafe {
@@ -1148,6 +1422,7 @@ impl Painter<'_> {
 
     pub fn image(&self, bitmap: &ID2D1Bitmap1, r: Rect) {
         if self.mute { return }
+        self.mark(r);
         unsafe { self.gpu.dc.DrawBitmap(bitmap, Some(&corners(r)), self.fade, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) }
     }
 
@@ -1156,6 +1431,7 @@ impl Painter<'_> {
         if self.mute { return }
         if self.scene.look.icons != Icons::Accent && (self.ink.is_none() || self.scene.look.icons == Icons::Colour) { return self.image(bitmap, r) }
         let c = if self.scene.look.icons == Icons::Accent { bright(self.scene.accent) } else { white(1.0) };
+        self.mark(r);
         unsafe {
             let dc = &self.gpu.dc;
             dc.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
@@ -1167,6 +1443,7 @@ impl Painter<'_> {
     /// A picture that fills a rounded pane and is cut at its edges.
     pub fn photo(&self, bitmap: &ID2D1Bitmap1, r: Rect, radius: f32) {
         if self.mute { return }
+        self.mark(r);
         unsafe {
             let size = bitmap.GetSize();
             let by = (r.w / size.width).max(r.h / size.height);
@@ -1185,6 +1462,8 @@ impl Painter<'_> {
         let Ok(layout) = self.gpu.layout(text, style, 9999.0, 1) else { return };
         let to = Outline { factory: self.gpu.shapes.clone(), dc: self.gpu.dc.clone(), brush: self.color(c).clone(), thick };
         let to: IDWriteTextRenderer = to.into();
+        let wide = self.gpu.measure(text, style, 9999.0, 1).0;
+        self.mark(rect(x - style.0 / 2.0, y - style.0 / 2.0, wide + style.0, style.high() + style.0));
         unsafe { let _ = layout.Draw(None, &to, x, y); }
         self.place();
     }
@@ -1194,20 +1473,26 @@ impl Painter<'_> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn words(&self, text: &str, x: f32, y: f32, w: f32, style: Style, c: Color, side: Side, lines: u32, struck: bool) -> (f32, f32) {
-        // The line through it would stay with words that are kept.
-        let Ok(layout) = (if struck { self.gpu.lay(text, style, w, lines) } else { self.gpu.layout(text, style, w, lines) }) else { return (0.0, 0.0) };
-        let mut m = DWRITE_TEXT_METRICS::default();
+        let Ok((layout, m)) = self.gpu.line(text, style, w, lines, side, struck) else { return (0.0, 0.0) };
         let cover = (matches!(side, Side::Middle) && !self.gpu.plain()).then(|| self.gpu.cover(text, style, w, lines));
         unsafe {
-            let _ = layout.SetTextAlignment(match side { Side::Left => DWRITE_TEXT_ALIGNMENT_LEADING, Side::Middle => DWRITE_TEXT_ALIGNMENT_CENTER, Side::Right => DWRITE_TEXT_ALIGNMENT_TRAILING });
-            if struck { let _ = layout.SetStrikethrough(BOOL(1), DWRITE_TEXT_RANGE { startPosition: 0, length: u32::MAX }); }
-            let _ = layout.GetMetrics(&mut m);
             // What is seen should be in the middle, not the room it asks for.
             let x = x + cover.map_or(0.0, |r| m.widthIncludingTrailingWhitespace / 2.0 - r.middle().0);
+            if !self.mute && m.lineCount > 0 {
+                // Letters may reach out of their line, in some fonts by a lot.
+                let far = style.0 * if self.gpu.plain() { 0.3 } else { 0.8 };
+                self.mark(rect(x + m.left - far, y + m.top - far, m.width + 2.0 * far, m.height + 2.0 * far));
+            }
             if !self.mute { self.gpu.dc.DrawTextLayout(D2D_POINT_2F { x, y }, &layout, self.color(c), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT) }
         }
         (m.widthIncludingTrailingWhitespace.min(w), style.high() * m.lineCount.min(lines).max(1) as f32)
     }
+}
+
+/// Where two of them overlap.
+fn meet(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
+    rect(x, y, (a.right().min(b.right()) - x).max(0.0), (a.bottom().min(b.bottom()) - y).max(0.0))
 }
 
 fn corners(r: Rect) -> D2D_RECT_F { D2D_RECT_F { left: r.x, top: r.y, right: r.right(), bottom: r.bottom() } }

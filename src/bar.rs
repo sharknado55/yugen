@@ -206,6 +206,8 @@ pub struct Bar {
     /// While something moves its window takes more clicks than it should.
     wide_open: bool,
     pub stale: bool,
+    /// Only what lies behind its glass changed.
+    pub dull: bool,
     /// Its glass on the screen, in pixels.
     glass: Body,
     /// How many pixels Explorer keeps free for it, on which screen.
@@ -254,7 +256,7 @@ impl Bar {
         let mut bar = Bar {
             who, window, target: None, layer: None, screen, items: Vec::new(), wins: Vec::new(), told: false, icons: HashMap::new(), wave: None, song: None, wave_at: None, calls: HashSet::new(), front: 0, ground: Ground::default(),
             grown: Flow::with(0.0, (0.92, 230.0), (0.92, 190.0)), tall: Spring::new(0.0, FOLLOW), wide: Spring::far(700.0, FOLLOW), gone: Spring::new(1.0, (0.86, 420.0)), mist: Spring::new(0.0, CALM), glide: Flow::new(0.0), lit: Spring::new(0.0, SWIFT), spots: Vec::new(), zones: Vec::new(),
-            hover: None, press: None, pressed: Spring::new(1.0, POP), drag: None, pieces: HashMap::new(), hold: None, cover: false, held: 0, moved: false, ends: (0.0, 1.0), high: 56.0, lift: 8.0, edge: Edge::Bottom, tip: (0.0, String::new(), Spring::new(0.0, CALM)), tip_at: [0; 4], home: 0.0, slot: 50.0, keys: String::new(), over: false, left: None, shut: None, region: [-1; 5], wide_open: true, stale: true, glass: Body::default(), room: (0, RECT::default()), second: 0, chosen: String::new(), chosen_part: None, ready: false,
+            hover: None, press: None, pressed: Spring::new(1.0, POP), drag: None, pieces: HashMap::new(), hold: None, cover: false, held: 0, moved: false, ends: (0.0, 1.0), high: 56.0, lift: 8.0, edge: Edge::Bottom, tip: (0.0, String::new(), Spring::new(0.0, CALM)), tip_at: [0; 4], home: 0.0, slot: 50.0, keys: String::new(), over: false, left: None, shut: None, region: [-1; 5], wide_open: true, stale: true, dull: false, glass: Body::default(), room: (0, RECT::default()), second: 0, chosen: String::new(), chosen_part: None, ready: false,
             peek: Peek { window: peek[0], round: 0.5, glass: None, drop: Drop::new(), home: Rect::default(), show: Spring::new(0.0, CALM), stage: Stage::default(), clear: false, shown: false, shots: peek[1], target: None, layer: None, path: String::new(), wins: Vec::new(), thumbs: Vec::new(), up: Spring::new(0.0, SWIFT), area: Rect::default(), zones: Vec::new(), hover: None, over: false, turn: 0, stale: false },
         };
         bar.attach(gpu)?;
@@ -577,7 +579,7 @@ impl App {
             Part::Music if middle => crate::media::ask(crate::media::Ask::Next),
             // The cover stops and goes on, everything else opens the player.
             Part::Music if self.bar.cover => crate::media::ask(crate::media::Ask::Toggle),
-            Part::Music => if self.bar.shut != Some(Page::Music) && self.song.is_some() { self.panel.source = source; self.open_beside(Page::Music, zone, 190.0 * s) },
+            Part::Music => if self.bar.shut != Some(Page::Music) && self.song.is_some() { self.panel.source = source; self.open_beside(Page::Music, zone, crate::panel::PLAYER * s) },
             Part::Weather => { let id = self.st.widgets.iter().find(|w| w.kind == Kind::Weather).map_or(0, |w| w.id); self.panel.source = source; self.open(Page::City(if self.st.place.is_some() { 0 } else { id })) }
             Part::Chip => index::open("taskmgr.exe"),
             Part::Keys => { tasks::next_language(self.bar.front); self.after(120, act(|a| a.bar.hear_keys())) }
@@ -723,6 +725,19 @@ impl App {
         self.bar.stale = true;
     }
 
+    /// A part that comes from somewhere else follows the pointer along the bar, in pixels of the screen.
+    pub fn steer_part(&mut self, part: Part, x: f32, y: f32) {
+        let (o, s) = (self.bar.on_screen(Rect::default()), self.bar.screen.scale);
+        let now = self.bar.edge.back((x - o.x) / s, (y - o.y) / s, self.bar.deep());
+        let grip = self.bar.pieces.get(&part).map_or(0.0, |p| p.w / 2.0);
+        self.bar.hold = Some(Hold { part, from: now, now, grip, moved: true });
+        self.bar.stale = true;
+        self.carry_part();
+    }
+
+    /// It left the bar again.
+    pub fn forget_part(&mut self) { self.bar.hold = None; self.bar.arranged() }
+
     /// The part in the hand goes where the pointer is, and the others make room.
     fn carry_part(&mut self) {
         let Some(h) = &self.bar.hold else { return };
@@ -739,7 +754,7 @@ impl App {
         if next != self.st.bar.parts { self.st.bar.parts = next; self.bar.arranged() }
     }
 
-    fn lay_part(&mut self) {
+    pub fn lay_part(&mut self) {
         let Some(h) = self.bar.hold.take() else { return };
         if h.moved && h.now.1 < self.bar.deep() - self.bar.lift - self.bar.high - 34.0 { self.st.bar.take(h.part) }
         // From the hand it flows into its place.
@@ -881,7 +896,8 @@ impl App {
         for p in b.pieces.values_mut() { moving |= p.off.step(seconds) | p.grow.step(seconds) }
         // While something moved the whole window took clicks. Once all is still, it has to give them back.
         let open = b.wide_open && other.is_none();
-        if !moving && !b.stale && !open { return false }
+        let dull = std::mem::take(&mut b.dull);
+        if !moving && !b.stale && !open && (!dull || b.layer.as_mut().is_none_or(|l| gpu.glaze(l, scene, None))) { return false }
         b.stale = false;
 
         let s = b.screen.scale;

@@ -240,12 +240,15 @@ fn draw(p: &mut Painter, area: Rect, kind: u8, bands: &Bands, phase: f32, tone: 
     }
 }
 
-/// The colour of a cover, dark enough to lie behind white words.
+/// The accent, dark enough to lie behind white words.
 fn deep(tone: Color) -> Color {
-    let mut c = Color { r: tone.r * 0.78, g: tone.g * 0.78, b: tone.b * 0.78, a: 1.0 };
-    while luminance(c) > 0.3 { c = Color { r: c.r * 0.94, g: c.g * 0.94, b: c.b * 0.94, a: 1.0 } }
+    let mut c = Color { r: tone.r * 0.9, g: tone.g * 0.9, b: tone.b * 0.9, a: 1.0 };
+    while luminance(c) > 0.34 { c = Color { r: c.r * 0.94, g: c.g * 0.94, b: c.b * 0.94, a: 1.0 } }
     c
 }
+
+/// How much of a pill the sound takes when it is loudest.
+const HIGH: f32 = 0.62;
 
 /// The sound behind a whole pill: it stands on the lower edge from one end to the other and only rises. In silence nothing is left.
 fn rise(p: &mut Painter, pill: Rect, kind: u8, bands: &Bands, phase: f32, tone: Color) {
@@ -259,7 +262,7 @@ fn rise(p: &mut Painter, pill: Rect, kind: u8, bands: &Bands, phase: f32, tone: 
     let xs = move |i: usize| pill.x + pill.w * i as f32 / steps as f32;
     let body = |high: &dyn Fn(f32) -> f32, c: Color| {
         // The highest never reaches the upper edge.
-        let top = |i: usize| { let (x, h) = (xs(i), half(xs(i))); (x, (pill.bottom() - (pill.h - 5.0) * high(i as f32 / steps as f32).clamp(0.0, 1.0)).clamp(first - h, last + h)) };
+        let top = |i: usize| { let (x, h) = (xs(i), half(xs(i))); (x, (pill.bottom() - pill.h * HIGH * high(i as f32 / steps as f32).clamp(0.0, 1.0)).clamp(first - h, last + h)) };
         let low = (0..=steps).rev().map(|i| (xs(i), last + half(xs(i))));
         p.shape((0..=steps).map(top).chain(low).enumerate().map(|(i, (x, y))| if i == 0 { Step::Move(x, y) } else { Step::Line(x, y) }).chain([Step::Close]), None, c);
     };
@@ -279,7 +282,7 @@ fn rise(p: &mut Painter, pill: Rect, kind: u8, bands: &Bands, phase: f32, tone: 
             let slot = pill.w / many as f32;
             for i in 0..many {
                 let (x, t) = (pill.x + slot * (i as f32 + 0.5), (i as f32 + 0.5) / many as f32);
-                let (h, high) = (half(x), (pill.h - 5.0) * soft(bands, t).clamp(0.0, 1.0));
+                let (h, high) = (half(x), pill.h * HIGH * soft(bands, t).clamp(0.0, 1.0));
                 let (low, w) = (last + h, slot * 0.62);
                 let top = (pill.bottom() - high).clamp(first - h, low);
                 if low - top > 0.5 { p.clipped(rect(x - w / 2.0, top, w, low - top), |p| p.fill(rect(x - w / 2.0, top, w, low - top + w), (w / 2.0).min(3.0), alpha(tone, 0.92))) }
@@ -315,10 +318,10 @@ impl App {
         v.phase = (v.phase + seconds * (2.2 + 4.0 * part(&v.bands, 0.0, 0.4))) % (200.0 * PI);
         (v.still, v.stale) = (quiet, false);
         let (bands, phase, still) = (v.bands, v.phase, v.still);
-        let App { bar, more, desk, st, gpu, scene, tune, .. } = self;
+        let App { bar, more, desk, st, gpu, scene, .. } = self;
         for b in std::iter::once(bar).chain(more) { if let (Some(layer), Some((area, fade))) = (&mut b.wave, b.wave_at) {
             let s = b.screen.scale;
-            let _ = gpu.paint(layer, (area.w * s).round() as u32, (area.h * s).round() as u32, (0.0, 0.0), s, scene, |p| rise(p, rect(0.0, 0.0, area.w, area.h), st.bar.wave, &bands, phase, deep(tune.tone)));
+            let _ = gpu.paint(layer, (area.w * s).round() as u32, (area.h * s).round() as u32, (0.0, 0.0), s, scene, |p| rise(p, rect(0.0, 0.0, area.w, area.h), st.bar.wave, &bands, phase, deep(scene.accent)));
             layer.put((area.x * s).round(), (area.y * s).round());
             layer.fade(gpu, fade);
         } }

@@ -5,6 +5,7 @@ use crate::bar::{cell, shade};
 use crate::clips::{self, Thing, What};
 use crate::geo::{rect, Rect};
 use crate::gpu::*;
+use crate::lyrics::Stand;
 use crate::motion::*;
 use crate::panel::Page;
 use crate::slider::Glider;
@@ -22,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, Set
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The room it has at the top of the screen, in dp.
-const ROOM: (f32, f32) = (560.0, 420.0);
+const ROOM: (f32, f32) = (620.0, 420.0);
 /// How high it is while it is small.
 const SMALL_HIGH: f32 = 34.0;
 /// How far the ramp of a notch reaches to each side.
@@ -40,6 +41,12 @@ const VIEW: f32 = 300.0;
 const HAUL: u64 = 180;
 /// How long a song that was stopped is still shown.
 const QUIET: Duration = Duration::from_secs(12);
+/// How often it looks whether the pointer is still on it, in milliseconds, and how long that may be away until it closes.
+const WATCH: u64 = 110;
+const LEAVES: Duration = Duration::from_millis(280);
+const SOON: Duration = Duration::from_millis(90);
+/// The pages it can always open on.
+pub const FIRST: [&str; 4] = ["Time", "Music", "Timer", "Shelf"];
 /// The parts it can hold while nothing is going on.
 pub const PARTS: [Part; 8] = [Part::Clock, Part::Weather, Part::Battery, Part::Task, Part::Net, Part::Sound, Part::Chip, Part::Keys];
 
@@ -48,7 +55,7 @@ pub enum Show { Gone, Empty, Parts, Live, Sound, Light, Power, Ears, Ring, Open,
 
 /// What the open island can show, each on a page of its own.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Leaf { Home, Music, Lyrics, Timer, Shelf }
+pub enum Leaf { Home, Music, Timer, Shelf }
 
 struct Hold { part: Part, grip: f32, now: (f32, f32), moved: bool }
 
@@ -80,11 +87,17 @@ pub struct Isle {
     slide: Spring,
     /// What was connected, how full its battery is, and whether it is worn.
     ears: (String, Option<u8>, bool),
-    /// The line of the song that stands in the middle, and how far the one in the small island has come.
-    line: Spring,
+    /// The words of the song, and how far the line in the small island has come.
+    stand: Stand,
     said: (String, Spring),
     /// Something is held over it.
     held: bool,
+    /// It already looks whether the pointer is still there, since when that is away, and how long it waits for it then.
+    watched: bool,
+    away: Option<Instant>,
+    stays: Duration,
+    /// What the window was told last about the pointer.
+    touched: bool,
     /// Something is dragged anywhere, so it waits for that.
     drags: bool,
     /// What lies on the shelf, the newest first.
@@ -98,7 +111,6 @@ pub struct Isle {
     /// Counts what is dragged, so that an old question does not end a new one.
     hauls: u32,
     thumbs: HashMap<String, Option<ID2D1Bitmap1>>,
-    turn: u32,
     zones: Vec<Zone>,
     hover: Option<usize>,
     press: Option<usize>,
@@ -119,14 +131,16 @@ pub struct Isle {
     /// Where it takes the pointer: the glass, and what else belongs to it at the edge.
     region: [[i32; 4]; 2],
     pub stale: bool,
+    /// Only what lies behind its glass changed.
+    pub dull: bool,
 }
 
 impl Isle {
     pub fn new(gpu: &Gpu, window: HWND, screen: Screen) -> Result<Isle> {
         let mut isle = Isle {
             window, target: None, layer: None, bars: Vec::new(), danced: None, screen, wide: Spring::far(60.0, (0.74, 330.0)), tall: Spring::far(SMALL_HIGH, (0.78, 360.0)), out: Spring::new(0.0, (0.72, 260.0)), fresh: Spring::new(0.0, CALM), wash: Spring::new(0.0, CALM),
-            show: Show::Gone, flash: None, near: false, open: false, leaf: Leaf::Home, gone: None, slide: Spring::new(1.0, (0.82, 300.0)), ears: Default::default(), line: Spring::new(0.0, (0.9, 120.0)), said: (String::new(), Spring::new(1.0, (0.9, 260.0))), held: false, drags: false, things: Vec::new(), roll: Spring::far(0.0, SWIFT), told: None, tiles: Vec::new(), grab: None, hauls: 0, thumbs: HashMap::new(), turn: 0, zones: Vec::new(), hover: None, press: None, pressed: Spring::new(1.0, POP), seek: Glider::new(0.0), slot: None, pulls: false, hold: None, pieces: HashMap::new(),
-            quiet: None, second: 0, known: [false; 2], under: 0, region: [[-1; 4]; 2], stale: true,
+            show: Show::Gone, flash: None, near: false, open: false, leaf: Leaf::Home, gone: None, slide: Spring::new(1.0, (0.82, 300.0)), ears: Default::default(), stand: Stand::new(), said: (String::new(), Spring::new(1.0, (0.9, 260.0))), held: false, watched: false, away: None, stays: LEAVES, touched: false, drags: false, things: Vec::new(), roll: Spring::far(0.0, SWIFT), told: None, tiles: Vec::new(), grab: None, hauls: 0, thumbs: HashMap::new(), zones: Vec::new(), hover: None, press: None, pressed: Spring::new(1.0, POP), seek: Glider::new(0.0), slot: None, pulls: false, hold: None, pieces: HashMap::new(),
+            quiet: None, second: 0, known: [false; 2], under: 0, region: [[-1; 4]; 2], stale: true, dull: false,
         };
         isle.attach(gpu)?;
         Ok(isle)
@@ -284,12 +298,14 @@ impl App {
         let s = self.isle_scale();
         let (x, y) = (x / s, y / s);
         let over = if kind == Mouse::Leave { None } else { hit(&self.isle.zones, x, y) };
+        self.isle.touched = kind != Mouse::Leave;
+        self.isle_watch();
         match kind {
             Mouse::Move => {
                 if self.isle.pulls { let slot = self.isle.slot.unwrap_or_default(); let to = self.isle.seek.pull(slot, x); self.song_to(to); self.isle.stale = true; return }
                 if self.isle.hold.is_some() { return self.isle_carry(x, y) }
                 if let Some((which, a, b)) = self.isle.grab.filter(|_| !self.by_finger) { return if (x - a).hypot(y - b) > 5.0 { self.isle_give(which) } }
-                self.isle.turn += 1;
+                self.isle.away = None;
                 if !self.isle.near {
                     (self.isle.near, self.isle.stale) = (true, true);
                     // Only passing over it on the way to a window opens nothing.
@@ -298,10 +314,7 @@ impl App {
                 if over != self.isle.hover { (self.isle.hover, self.isle.stale) = (over, true) }
             }
             Mouse::Leave => if !self.isle.pulls && self.isle.hold.is_none() && self.isle.grab.is_none() {
-                self.isle.turn += 1;
                 (self.isle.hover, self.isle.stale) = (None, true);
-                let turn = self.isle.turn;
-                self.after(if self.isle.open { 320 } else { 120 }, act(move |a| if a.isle.turn == turn { a.isle.near = false; a.isle_open(false) }));
             },
             Mouse::Down => {
                 self.isle.press = over;
@@ -367,18 +380,19 @@ impl App {
         (self.isle.open, self.isle.stale, self.isle.slot) = (on, true, None);
         // Small pictures are only kept while they can be seen.
         if !on { self.after(700, act(|a| if !a.isle.open { a.isle.thumbs.clear() })) }
-        if on { self.isle_begin(); self.isle.flash = None; let at = self.heard(); self.isle.seek = Glider::new(at); if self.isle_sings() { media::ask(media::Ask::Time) } }
+        if on { self.isle_watch(); self.isle_begin(); self.isle.flash = None; let at = self.heard(); self.isle.seek = Glider::new(at); if self.isle_sings() { media::ask(media::Ask::Time) } }
     }
 
     /// The pages there are now, from the left.
     fn isle_leaves(&self) -> Vec<Leaf> {
         let i = &self.st.isle;
-        [(Leaf::Home, true), (Leaf::Music, i.music && self.song.is_some()), (Leaf::Lyrics, self.st.lyrics.on && self.song.is_some()), (Leaf::Timer, i.timer && self.st.time_left() > 0), (Leaf::Shelf, i.shelf)].into_iter().filter(|l| l.1).map(|l| l.0).collect()
+        [(Leaf::Home, true), (Leaf::Music, i.music && self.song.is_some()), (Leaf::Timer, i.timer && self.st.time_left() > 0), (Leaf::Shelf, i.shelf)].into_iter().filter(|l| l.1).map(|l| l.0).collect()
     }
 
-    /// It opens on what is going on.
+    /// It opens on the page the user chose, or on what is going on.
     fn isle_begin(&mut self) {
-        let now = if self.isle.held { Leaf::Shelf } else if self.isle_sings() { Leaf::Music } else if self.st.isle.timer && self.st.time_left() > 0 { Leaf::Timer } else { Leaf::Home };
+        let chosen = [None, Some(Leaf::Home), Some(Leaf::Music), Some(Leaf::Timer), Some(Leaf::Shelf)][self.st.isle.first.min(4) as usize].filter(|l| self.isle_leaves().contains(l));
+        let now = if self.isle.held { Leaf::Shelf } else if let Some(l) = chosen { l } else if self.isle_sings() { Leaf::Music } else if self.st.isle.timer && self.st.time_left() > 0 { Leaf::Timer } else { Leaf::Home };
         (self.isle.leaf, self.isle.gone) = (now, None);
         self.isle.slide.jump(1.0);
         self.isle_look();
@@ -415,7 +429,7 @@ impl App {
     }
 
     /// Only this much of the shelf is known after a restart.
-    fn isle_keep(&mut self) { (self.st.clips, self.st.isle.files) = clips::lasting(&self.isle.things) }
+    pub fn isle_keep(&mut self) { (self.st.clips, self.st.isle.files) = clips::lasting(&self.isle.things) }
 
     /// Something was copied, or laid on the shelf.
     pub fn isle_copied(&mut self, new: Vec<What>, laid: bool) {
@@ -479,7 +493,6 @@ impl App {
     pub fn isle_shelf(&mut self, news: crate::shelf::News) {
         use crate::shelf::News;
         if !self.st.isle.on || !self.st.isle.shelf { return }
-        self.isle.turn += 1;
         self.isle.stale = true;
         match news {
             News::Over(true) => {
@@ -494,8 +507,8 @@ impl App {
             }
         }
         // It stays for a moment, so that one can see what lies there now.
-        let turn = self.isle.turn;
-        self.after(1400, act(move |a| if a.isle.turn == turn { a.isle.near = false; a.isle_open(false) }));
+        (self.isle.away, self.isle.stays) = (None, Duration::from_millis(1400));
+        self.isle_watch();
     }
 
     /// One thing, or all files, go where the user carries them.
@@ -511,12 +524,11 @@ impl App {
             self.isle.things.retain(|t| t.pinned || !t.laid || !gives.iter().any(|g| g.id == t.id));
             self.isle_keep();
         }
-        self.isle.turn += 1;
         self.isle.stale = true;
         // Explorer moves files by itself, a little later and without saying so.
         for ms in [600, 2500] { self.after(ms, act(|a| a.isle_look())) }
-        let turn = self.isle.turn;
-        self.after(900, act(move |a| if a.isle.turn == turn { a.isle.near = false; a.isle_open(false) }));
+        (self.isle.away, self.isle.stays) = (None, Duration::from_millis(900));
+        self.isle_watch();
     }
 
     fn isle_carry(&mut self, x: f32, y: f32) {
@@ -559,11 +571,12 @@ impl App {
         let there = (to != Show::Gone) as i32 as f32;
         if i.out.goal != there { i.out.goal = there; i.stale = true }
         if i.stale && i.show == Show::Open { i.seek.follow(heard) }
-        let mut moving = i.wide.step(seconds) | i.tall.step(seconds) | i.out.step(seconds) | i.fresh.step(seconds) | i.wash.step(seconds) | i.pressed.step(seconds) | i.seek.step(seconds) | i.slide.step(seconds) | i.line.step(seconds) | i.roll.step(seconds) | i.said.1.step(seconds);
+        let mut moving = i.wide.step(seconds) | i.tall.step(seconds) | i.out.step(seconds) | i.fresh.step(seconds) | i.wash.step(seconds) | i.pressed.step(seconds) | i.seek.step(seconds) | i.slide.step(seconds) | i.stand.step(seconds) | i.roll.step(seconds) | i.said.1.step(seconds);
         if !i.slide.moving() { i.gone = None }
         if i.show == Show::Open { moving |= tune.step(seconds) }
         for p in i.pieces.values_mut() { moving |= p.2.step(seconds) }
-        if !moving && !i.stale { return false }
+        let dull = std::mem::take(&mut i.dull) && i.show != Show::Gone;
+        if !moving && !i.stale && (!dull || i.layer.as_mut().is_none_or(|l| gpu.glaze(l, scene, None))) { return false }
         i.stale = false;
         let Some(layer) = &mut i.layer else { return false };
 
@@ -597,17 +610,16 @@ impl App {
         let long = parts.iter().map(|p| p.1 + GAP).sum::<f32>() - if parts.is_empty() { 0.0 } else { GAP };
 
         let arrows = if leaves.len() > 1 { ARROW } else { 0.0 };
+        // The words of the song: which line it is at, for the page and for the small island.
+        let worded = i.stand.follow(lyrics, song.filter(|_| st.lyrics.on), i.show == Show::Open && i.leaf == Leaf::Music && i.fresh.at > 0.1);
+        moving |= i.stand.line.moving() || i.stand.how.moving();
         let leaf_room = |leaf: Leaf| match leaf {
             Leaf::Home => (320.0, 108.0),
-            Leaf::Music => (392.0, song.map_or(180.0, player::tall)),
-            Leaf::Lyrics => (440.0, 176.0),
+            Leaf::Music => song.map_or((392.0, 180.0), |s| player::size(s, worded)),
             Leaf::Timer => (300.0, 72.0),
             Leaf::Shelf => if i.things.is_empty() { (300.0, 108.0) } else { (ACROSS as f32 * CARD.0 - BETWEEN + 36.0, 52.0 + shelf_tall(i.things.len()).min(VIEW) + 6.0) },
         };
-        // The words of the song: which line it is at, for the page and for the small island.
         let sung = song.and_then(|s| lyrics.line(s.at() + crate::lyrics::EARLY));
-        let row = sung.map_or(-0.6, |n| n as f32);
-        if i.line.goal != row { if (i.line.goal - row).abs() > 4.0 { i.line.jump(row) } else { i.line.goal = row } moving = true }
         let line_now = if st.lyrics.on && st.lyrics.small && i.show == Show::Live && song.is_some_and(|s| s.playing) { sung.map_or("", |n| lyrics.lines[n].1.as_str()) } else { "" };
         if i.said.0 != line_now { i.said.0 = line_now.into(); i.said.1.jump(0.0); i.said.1.goal = 1.0; moving = true }
         const LINE: Style = Style(15.0, 600.0, -0.005, 1.3);
@@ -799,11 +811,10 @@ impl App {
                                     } else if let Some((n, plugged)) = facts.battery { { ui.p.ink = None; cell(ui.p, end - 20.0, line, n, plugged, true, colour); ui.p.ink = ink } }
                                 }
                                 Leaf::Music => if let Some(song) = song {
-                                    slot = player::draw(ui, area, song, desk.cover.as_ref(), &i.seek, tune.to);
+                                    slot = player::draw(ui, area, &player::View { song, cover: desk.cover.as_ref(), seek: &i.seek, to: tune.to, lyrics, wanted: st.lyrics.on, stand: &i.stand });
                                     // Holding the knob is no click.
                                     if let Some(a) = slot { ui.zones.push(Zone { area: a, act: act(|_| {}) }) }
                                 },
-                                Leaf::Lyrics => sheet(ui, area, lyrics, i.line.at, song.is_some_and(|s| s.time.seeks)),
                                 Leaf::Timer => {
                                     let x = area.x + 40.0;
                                     ui.p.ring(x, line, 18.0, white(0.25), 3.0);
@@ -873,57 +884,45 @@ impl App {
             // The pointer that called it rests at the edge, above the glass. That is still on it, or it would go and come forever.
             else if st.isle.shy { [px(ROOM.0 / 2.0 - 90.0), 0, px(ROOM.0 / 2.0 + 90.0), glass[1] + 4] } else { [0; 4] };
         cut(i.window, &mut i.region, [glass, more]);
-        // The window may have been hidden from the hand while a song ended under it.
-        if pretended().is_empty() && self.isle.near && !self.isle.pulls && self.isle.hold.is_none() && !moving { self.isle_left() }
         moving
     }
 
-    /// When the glass shrinks away from the pointer, Windows says nothing. So it looks for itself.
-    fn isle_left(&mut self) {
-        let mut at = Default::default();
-        unsafe { let _ = GetCursorPos(&mut at); }
-        let a = self.isle.screen.area;
-        let x = at.x - (a.left + a.right - (ROOM.0 * self.isle_scale()) as i32) / 2;
-        let y = at.y - a.top;
-        if !self.isle.region.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) {
-            self.isle.turn += 1;
-            let turn = self.isle.turn;
-            self.after(200, act(move |a| if a.isle.turn == turn { a.isle.near = false; a.isle_open(false) }));
-        }
+    /// While the pointer may be on it, it looks every now and then whether that is still so. Windows doesn't say when the glass shrinks
+    /// away from the pointer, and not always when the pointer leaves.
+    fn isle_watch(&mut self) {
+        if self.isle.watched { return }
+        self.isle.watched = true;
+        self.after(WATCH, act(|a| a.isle_look_out()));
     }
-}
 
-/// The words of the song. The line of the moment stands in the middle, the others get fainter away from it.
-fn sheet(ui: &mut Ui, area: Rect, lyrics: &crate::lyrics::Lyrics, at: f32, seeks: bool) {
-    let mid = area.middle().1;
-    if lyrics.lines.is_empty() {
-        ui.p.text(if lyrics.asks { "Looking for the lyrics" } else { "No lyrics for this song" }, area.x, mid - BODY.high() / 2.0, area.w, BODY, SOFT, Side::Middle, 1);
-        return;
-    }
-    let style = Style(21.0, 700.0, -0.012, 1.24);
-    let (x, w) = (area.x + 30.0, area.w - 60.0);
-    let last = lyrics.lines.len() as i32 - 1;
-    let tall = |n: i32| 14.0 + if n < 0 || n > last { 26.0 } else { let t = &lyrics.lines[n as usize].1; if t.is_empty() { 26.0 } else { ui.p.gpu.measure(t, style, w, 2).1 } };
-    // Lines differ in height, so the way from one middle to the next does too.
-    let near = at.floor() as i32;
-    let part = at - near as f32;
-    let step = |n: i32| (tall(n) + tall(n + 1)) / 2.0;
-    let mut spots = vec![(near, mid - part * step(near))];
-    for n in near + 1..=near + 5 { let y = spots.last().unwrap().1 + step(n - 1); spots.push((n, y)) }
-    let mut y = spots[0].1;
-    for n in (near - 4..near).rev() { y -= step(n); spots.push((n, y)) }
-    let highs: Vec<f32> = spots.iter().map(|s| tall(s.0) - 14.0).collect();
-    for ((n, y), high) in spots.into_iter().zip(highs) {
-        let off = (y - mid).abs();
-        let light = (1.0 - off / (area.h / 2.0 - 4.0)).clamp(0.0, 1.0);
-        if n < 0 || n > last || light < 0.02 { continue }
-        let (time, text) = &lyrics.lines[n as usize];
-        let much = (1.0 - (n as f32 - at).abs()).clamp(0.0, 1.0);
-        let place = rect(x, y - high / 2.0, w, high);
-        let c = white(light * (0.55 + 0.45 * much));
-        let time = *time;
-        let draw = |p: &mut Painter| p.zoomed(place, 0.9 + 0.1 * much, |p| if text.is_empty() { p.icon(signs::MUSIC, area.middle().0 - 11.0, y - 11.0, 22.0, c) } else { p.text(text, x, place.y, w, style, c, Side::Middle, 2); });
-        if seeks { ui.button(place.inset(-3.0), 12.0, act(move |_| crate::media::ask(crate::media::Ask::Seek(time.max(0)))), draw) } else { draw(ui.p) }
+    fn isle_look_out(&mut self) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+        self.isle.watched = false;
+        if !self.isle.near && !self.isle.open { self.isle.away = None; return }
+        // Someone may still pull something there. Without a button that is over, whatever was said about it.
+        let pressed = if pretended().is_empty() { [VK_LBUTTON, VK_RBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0) } else { self.isle.press.is_some() || self.isle.held };
+        if !pressed {
+            self.isle.held = false;
+            if self.isle.pulls || self.isle.hold.is_some() || self.isle.grab.is_some() { self.isle_lost() }
+        }
+        let on = if pretended().is_empty() {
+            let mut at = Default::default();
+            unsafe { let _ = GetCursorPos(&mut at); }
+            let a = self.isle.screen.area;
+            let (x, y) = (at.x - (a.left + a.right - (ROOM.0 * self.isle_scale()) as i32) / 2, at.y - a.top);
+            self.isle.region.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+        } else { self.isle.touched };
+        // A finger leaves no pointer behind.
+        let on = on || self.finger.is_some() || self.rests == Some(Who::Isle);
+        if on || pressed { self.isle.away = None } else {
+            let since = *self.isle.away.get_or_insert_with(Instant::now);
+            // What was laid on it, or was called there by hand, is left a moment longer.
+            if since.elapsed() >= if self.isle.open { self.isle.stays } else { SOON } {
+                (self.isle.near, self.isle.away, self.isle.stays) = (false, None, LEAVES);
+                return self.isle_open(false);
+            }
+        }
+        self.isle_watch();
     }
 }
 

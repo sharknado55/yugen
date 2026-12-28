@@ -200,13 +200,14 @@ fn windows(without: &[isize]) -> Vec<RECT> {
         if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() { return None }
         let (mut process, mut hidden, mut r) = (0, 0u32, RECT::default());
         GetWindowThreadProcessId(w, Some(&mut process));
+        if process == me { return None }
         let _ = DwmGetWindowAttribute(w, DWMWA_CLOAKED, &mut hidden as *mut _ as *mut _, 4);
         let mut name = [0u16; 32];
         let n = GetClassNameW(w, &mut name) as usize;
         let desktop = matches!(String::from_utf16_lossy(&name[..n]).as_str(), "WorkerW" | "Progman" | "Shell_TrayWnd");
         // Windows that let everything through are mostly there to draw nothing.
         let ghost = GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 == (WS_EX_TRANSPARENT | WS_EX_LAYERED).0;
-        (process != me && hidden == 0 && !desktop && !ghost && GetWindowRect(w, &mut r).is_ok() && r.right > r.left && r.bottom > r.top).then_some(r)
+        (hidden == 0 && !desktop && !ghost && GetWindowRect(w, &mut r).is_ok() && r.right > r.left && r.bottom > r.top).then_some(r)
     }).collect()
 }
 
@@ -223,10 +224,12 @@ fn instead(a: RECT) -> bool {
         SEEN.with_borrow_mut(|seen| {
             (seen.0, seen.1) = ((a.right - a.left) as usize, (a.bottom - a.top) as usize);
             seen.2.clear();
-            for y in a.top - s.top..a.bottom - s.top { for x in a.left - s.left..a.right - s.left {
-                let i = (y.max(0) as usize % h * w + (x.max(0) as usize + on) % w) * 4;
-                seen.2.extend_from_slice(&pixels[i..i + 4]);
-            } }
+            // In whole pieces of a line, so that pretending costs next to nothing.
+            for y in a.top - s.top..a.bottom - s.top {
+                let line = &pixels[y.max(0) as usize % h * w * 4..][..w * 4];
+                let (mut at, mut left) = (((a.left - s.left).max(0) as usize + on) % w, seen.0);
+                while left > 0 { let n = left.min(w - at); seen.2.extend_from_slice(&line[at * 4..(at + n) * 4]); (at, left) = (0, left - n) }
+            }
         });
         true
     })

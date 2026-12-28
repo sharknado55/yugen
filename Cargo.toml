@@ -1,6 +1,6 @@
 [package]
 name = "yugen"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "A calm desktop for Windows in liquid and frosted glass"
@@ -34,6 +34,8 @@ windows = { version = "0.58", features = [
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Audio_Endpoints",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WiFi",
     "Win32_Networking_WinHttp",
     "Win32_Security",

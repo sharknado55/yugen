@@ -89,19 +89,29 @@ pub fn add(all: &mut Vec<Thing>, new: Vec<What>, laid: bool) {
 
 fn pins() -> std::path::PathBuf { State::folder().join("pins") }
 
-/// What is still known from before.
-pub fn begin(pinned: &[Pin], files: &[String]) -> Vec<Thing> {
+/// A picture that is whole at both ends. After a power cut a file may be nothing but zeros.
+fn whole(png: &[u8]) -> bool { png.starts_with(b"\x89PNG") && png.windows(4).rev().take(12).any(|w| w == b"IEND") }
+
+/// What is still known from before. [sure] is whether the settings were found as they were left. If not, pictures that they say
+/// nothing about were pinned as well, and are again.
+pub fn begin(pinned: &[Pin], files: &[String], sure: bool) -> Vec<Thing> { begin_in(&pins(), pinned, files, sure) }
+
+fn begin_in(pins: &std::path::Path, pinned: &[Pin], files: &[String], sure: bool) -> Vec<Thing> {
+    let picture = |id: u64| std::fs::read(pins.join(format!("{id}.png"))).ok().filter(|p| whole(p)).map(|p| What::Picture(Arc::new(p)));
     let kept = pinned.iter().filter_map(|p| {
-        let what = if !p.file.is_empty() { What::File(p.file.clone()) } else if p.picture != 0 { What::Picture(Arc::new(std::fs::read(pins().join(format!("{}.png", p.picture))).ok()?)) } else { said(p.text.clone())? };
+        let what = if !p.file.is_empty() { What::File(p.file.clone()) } else if p.picture != 0 { picture(p.picture)? } else { said(p.text.clone())? };
         let mut t = Thing::new(what, p.laid);
         if p.picture != 0 { t.id = p.picture }
         t.pinned = true;
         Some(t)
     });
-    let all: Vec<Thing> = kept.chain(files.iter().map(|f| Thing::new(What::File(f.clone()), true))).collect();
+    let mut all: Vec<Thing> = kept.chain(files.iter().map(|f| Thing::new(What::File(f.clone()), true))).collect();
     // Pictures nobody needs any more.
-    if let Ok(list) = std::fs::read_dir(pins()) {
-        for f in list.flatten() { if !all.iter().any(|t| f.file_name().to_string_lossy() == format!("{}.png", t.id)) { let _ = std::fs::remove_file(f.path()); } }
+    for f in std::fs::read_dir(pins).into_iter().flatten().flatten() {
+        let id = f.file_name().to_string_lossy().strip_suffix(".png").and_then(|n| n.parse::<u64>().ok());
+        if id.is_some_and(|id| all.iter().any(|t| t.id == id)) { continue }
+        if sure { let _ = std::fs::remove_file(f.path()); continue }
+        if let Some((id, what)) = id.and_then(|id| Some((id, picture(id)?))) { all.push(Thing { id, what, pinned: true, laid: false }) }
     }
     all
 }
@@ -310,6 +320,24 @@ mod tests {
     use super::*;
 
     fn text(t: &str) -> What { said(t.into()).unwrap() }
+
+    #[test]
+    fn pinned_pictures_outlive_the_settings() {
+        unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+        let folder = std::env::temp_dir().join(format!("yugen-pins-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let png = to_png(2, 1, &[9, 8, 7, 255, 1, 2, 3, 255]).unwrap();
+        for (id, what) in [(5, &png[..]), (6, &png[..]), (7, &[0; 300]), (8, &png[..png.len() / 2])] { crate::store::put(&folder.join(format!("{id}.png")), what).unwrap() }
+        let known = [Pin { picture: 5, ..Default::default() }, Pin { picture: 7, ..Default::default() }];
+        let ids = |all: Vec<Thing>| { let mut n: Vec<u64> = all.iter().filter(|t| t.pinned).map(|t| t.id).collect(); n.sort(); n };
+        // The settings were lost: every whole picture is pinned again, and nothing is thrown away.
+        assert_eq!((ids(begin_in(&folder, &[], &[], false)), ids(begin_in(&folder, &known, &[], false))), (vec![5, 6], vec![5, 6]));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 4);
+        // As they were left: what they don't name goes.
+        assert_eq!(ids(begin_in(&folder, &known, &[], true)), vec![5]);
+        assert!(!folder.join("6.png").exists() && folder.join("5.png").exists());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn links_are_told_from_text() {

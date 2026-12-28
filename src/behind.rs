@@ -4,7 +4,7 @@ use crate::eyes::{self, Spot, Watch};
 use crate::geo::Rect;
 use crate::live::{self, Film, News, Place, Shows};
 use crate::store::Glass;
-use crate::wall::{Raw, Scene, Soft};
+use crate::wall::{self, Raw, Scene, Soft};
 use crate::{desk, pretended, tasks, App, Who, WALL};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -89,7 +89,7 @@ impl App {
             }
         }
         // Nobody sees it behind a large window, and on the battery it would only cost time.
-        let rests = self.moving.asked.is_some() && (self.filled() || self.games() || self.covered() || self.moving.dark || self.st.film_saves && self.status.battery.is_some_and(|b| !b.1));
+        let rests = self.moving.asked.is_some() && (self.filled() || self.games() || self.st.film_rests && self.covered() || self.moving.dark || self.st.film_saves && self.status.battery.is_some_and(|b| !b.1));
         if rests != self.moving.rests { self.moving.rests = rests; live::order(live::Do::Rest(rests)) }
     }
 
@@ -146,7 +146,7 @@ impl App {
         self.moving.left = true;
         if let Some(p) = &self.moving.pictures { if clear { self.scene.clear = Some(p[turn].clone()) } }
         if let Some(s) = soft {
-            if let Ok(frost) = self.gpu.picture(s.w as u32, s.h as u32, &s.pixels) { self.scene.frost = Some(frost) }
+            if let Ok(frost) = self.gpu.moving_picture(self.scene.frost.clone(), s.w as u32, s.h as u32, &s.pixels) { self.scene.frost = Some(frost) }
             // From one scene to the next the glass does not jump from bright to dark.
             self.scene.dim = if self.moving.begun { self.scene.dim + (s.dim - self.scene.dim) * 0.2 } else { s.dim };
             if !self.moving.begun {
@@ -164,9 +164,9 @@ impl App {
     fn scene_moves(&mut self) {
         self.desk.lights();
         // Where programs lie behind the glass, the film is seen between them already.
-        let film = self.bars().any(|b| !self.behind.contains_key(&b.who));
-        self.bar.stale |= film;
-        self.isle.stale |= self.st.isle.skin == 0 && !self.behind.contains_key(&Who::Isle);
+        let App { bar, more, behind, .. } = self;
+        for b in std::iter::once(bar).chain(more) { b.dull |= !behind.contains_key(&b.who) }
+        self.isle.dull |= self.st.isle.skin == 0 && !self.behind.contains_key(&Who::Isle);
         for (who, stage) in [(Who::Panel, &mut self.panel.stage), (Who::Start, &mut self.start.stage), (Who::Peek, &mut self.bar.peek.stage)] { stage.stale |= !self.behind.contains_key(&who) }
     }
 
@@ -181,7 +181,7 @@ impl App {
         let look = &self.st.look;
         let mut spots = Vec::new();
         let sees = !self.games() && eyes::SEES.load(Relaxed) && !self.moving.dark;
-        if self.moving.guest && sees && !self.filled() && !self.covered() { spots.push(Spot { who: Who::Desk, area: desk::whole(&self.screens) }) }
+        if self.moving.guest && sees && !self.filled() && !(self.st.film_rests && self.covered()) { spots.push(Spot { who: Who::Desk, area: desk::whole(&self.screens) }) }
         if look.through && !matches!(look.glass, Glass::Plain | Glass::Material) && !self.filled() && sees {
             let s = self.bar.screen.scale;
             let more = AROUND * s;
@@ -211,19 +211,22 @@ impl App {
             return eyes::BUSY.store(false, Relaxed);
         }
         let wanted = self.moving.watched.as_ref().is_some_and(|w| w.spots.iter().any(|s| s.who == who));
-        match raw.filter(|_| wanted).and_then(|r| Scene::new(&self.gpu, &r, self.st.look.clone()).ok()) {
-            Some(mut s) => {
+        let before = self.behind.remove(&who);
+        if raw.is_none() { wall::no_spare() }
+        if let Some(raw) = raw.filter(|_| wanted) {
+            let dim = before.as_ref().map(|b| b.dim);
+            if let Ok(mut s) = Scene::next(&self.gpu, &raw, self.st.look.clone(), before) {
                 // The accent is that of the wallpaper everywhere.
                 s.accent = self.scene.accent;
-                if let Some(before) = self.behind.get(&who) { s.dim = before.dim + (s.dim - before.dim) * 0.35 }
+                if let Some(d) = dim { s.dim = d + (s.dim - d) * 0.35 }
                 self.behind.insert(who, s);
             }
-            None => { self.behind.remove(&who); }
+            wall::used(raw);
         }
         eyes::BUSY.store(false, Relaxed);
         match who {
-            Who::Bar | Who::Bar2 | Who::Bar3 | Who::Bar4 => self.bar.stale = true,
-            Who::Isle => self.isle.stale = true,
+            Who::Bar | Who::Bar2 | Who::Bar3 | Who::Bar4 => for b in self.bars_mut() { b.dull |= b.who == who },
+            Who::Isle => self.isle.dull = true,
             Who::Panel => self.panel.stage.stale = true,
             Who::Start => self.start.stage.stale = true,
             Who::Peek => self.bar.peek.stage.stale = true,

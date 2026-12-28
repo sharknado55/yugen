@@ -8,13 +8,13 @@ use crate::motion::*;
 use crate::panel::Page;
 use crate::signs;
 use crate::index::{self, Picture};
-use crate::store::{Kind, State, Widget};
+use crate::store::{Kind, Part, State, Widget};
 use crate::ui::{act, hit, Act, Ui, Zone};
 use crate::{App, Mouse, Screen, RAISED, WALL};
 use std::{collections::HashMap, sync::atomic::Ordering::Relaxed, time::Instant};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::core::Result;
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::DirectComposition::{IDCompositionTarget, IDCompositionVisual2};
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -34,8 +34,6 @@ pub fn whole(screens: &[Screen]) -> RECT {
 struct Slot {
     id: u32,
     layer: Layer,
-    /// What is on the glass, while the glass alone is drawn again and again.
-    words: Option<Layer>,
     /// The sound that is playing.
     wave: Option<Layer>,
     /// Only its glass has to be drawn.
@@ -88,9 +86,18 @@ struct Held {
     id: u32,
     since: Instant,
     from: (f32, f32),
+    now: (f32, f32),
     start: Rect,
     drag: Option<Drag>,
+    /// It was just taken out of the list of widgets.
+    fresh: bool,
+    /// Above the bar: the part it becomes there, and whether that is new in it.
+    into: Option<(Part, bool)>,
 }
+
+/// What can be dragged out of a page.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Load { Widget(Kind), Part(Part) }
 
 pub struct Desk {
     pub window: HWND,
@@ -104,7 +111,9 @@ pub struct Desk {
     ghosted: Option<Rect>,
     slots: Vec<Slot>,
     bars: Vec<Bar>,
-    message: Option<(String, Widget)>,
+    message: Option<(String, Widget, Option<Part>)>,
+    /// Something is dragged and could be dropped to remove it, and whether it is right above that now.
+    bin: (bool, bool),
     turn: u32,
     pub editing: bool,
     held: Option<Held>,
@@ -118,6 +127,8 @@ pub struct Desk {
     pub icons: HashMap<String, Option<ID2D1Bitmap1>>,
     photos: HashMap<String, (u32, Option<ID2D1Bitmap1>)>,
     pub cover: Option<ID2D1Bitmap1>,
+    /// The words of the song on its widgets.
+    stand: crate::lyrics::Stand,
     months: HashMap<u32, i32>,
 }
 
@@ -125,8 +136,8 @@ impl Desk {
     pub fn new(gpu: &Gpu, window: HWND) -> Result<Desk> {
         let mut desk = Desk {
             window, target: None, root: None, under: None, middle: None, veil: None, veiled: Spring::new(0.0, CALM), ghost: None, ghosted: None,
-            slots: Vec::new(), bars: Vec::new(), message: None, turn: 0, editing: false, held: None, origin: (0.0, 0.0), size: (1, 1),
-            region: vec![[-1; 5]], open: false, rang: false, second: 0, icons: HashMap::new(), photos: HashMap::new(), cover: None, months: HashMap::new(),
+            slots: Vec::new(), bars: Vec::new(), message: None, bin: (false, false), turn: 0, editing: false, held: None, origin: (0.0, 0.0), size: (1, 1),
+            region: vec![[-1; 5]], open: false, rang: false, second: 0, icons: HashMap::new(), photos: HashMap::new(), cover: None, stand: crate::lyrics::Stand::new(), months: HashMap::new(),
         };
         desk.attach(gpu)?;
         Ok(desk)
@@ -277,6 +288,10 @@ impl App {
         // On the screen with the pointer, as near to it as there is room.
         let mut at = Default::default();
         unsafe { let _ = GetCursorPos(&mut at); }
+        self.add_at(kind, at);
+    }
+
+    fn add_at(&mut self, kind: Kind, at: POINT) -> u32 {
         let s = self.screen_at(at.x, at.y).clone();
         let screen = if s.main { String::new() } else { s.name.clone() };
         let ((w, h), _) = kind.size();
@@ -292,12 +307,19 @@ impl App {
         self.st.widgets.push(Widget { id, screen, ..self.fresh(kind) });
         for ((id, _), r) in kept.iter().zip(places) { if let Some(w) = self.st.widget_mut(*id) { (w.x, w.y, w.w, w.h, w.room) = (r.x, r.y, r.w, r.h, [all_w, all_h, small]) } }
         self.edit(true);
+        id
     }
+
 
     pub fn remove(&mut self, id: u32) {
         let Some(at) = self.st.widgets.iter().position(|w| w.id == id) else { return };
         let gone = self.st.widgets.remove(at);
-        self.desk.message = Some((format!("{} removed", gone.kind.name()), gone));
+        self.tell(format!("{} removed", gone.kind.name()), gone, None);
+    }
+
+    /// Says it for a while, with a way back. That also takes [part] out of the bar again.
+    fn tell(&mut self, what: String, gone: Widget, part: Option<Part>) {
+        self.desk.message = Some((what, gone, part));
         self.desk.turn += 1;
         self.desk.bars[1].stale = true;
         let turn = self.desk.turn;
@@ -305,18 +327,21 @@ impl App {
     }
 
     fn undo(&mut self) {
-        if let Some((_, w)) = self.desk.message.take() { self.st.widgets.push(w) }
+        let Some((_, w, part)) = self.desk.message.take() else { return };
+        self.st.widgets.push(w);
+        if let Some(part) = part { self.st.bar.take(part); self.bar.arranged() }
     }
 
     /// Editing makes widgets movable. They can be resized, changed and removed too.
     pub fn edit(&mut self, on: bool) {
         if self.desk.editing == on { return }
+        self.put_back();
         self.desk.editing = on;
         self.desk.held = None;
         self.desk.ghosted = None;
         self.desk.stale();
-        // So Escape is heard.
-        if on { crate::come(self.desk.window) }
+        // So Escape is heard. The widgets come in front of the open windows meanwhile, or nobody could see what is moved.
+        if on { self.show_all(); crate::come(self.desk.window) } else { self.lower() }
     }
 
     pub fn place_desk(&mut self) {
@@ -388,7 +413,7 @@ impl App {
                     let mut held = Spring::new(if now { 1.0 } else { 0.8 }, POP);
                     held.goal = 1.0;
                     self.desk.slots.push(Slot {
-                        id: w.id, layer, words: None, wave: None, lit: false, place: [far(goal.x), far(goal.y), far(goal.w), far(goal.h)], scale, zones: Vec::new(), hover: None, press: None, pressed: Spring::new(1.0, POP), held,
+                        id: w.id, layer, wave: None, lit: false, place: [far(goal.x), far(goal.y), far(goal.w), far(goal.h)], scale, zones: Vec::new(), hover: None, press: None, pressed: Spring::new(1.0, POP), held,
                         level: Spring::new(0.0, CALM), poured: None, rise: Spring::new(1.0, POP), now: String::new(), shown: (false, None, 0), stale: true,
                     });
                     self.desk.slots.len() - 1
@@ -407,13 +432,32 @@ impl App {
     pub fn desk_frame(&mut self, seconds: f32) -> bool {
         let mut moving = false;
         if let Some(h) = &self.desk.held { if h.drag.is_none() && !self.desk.editing { moving |= self.hold() } }
-        let App { desk, st, scene, gpu, weather, ticked, screens, song, pulse, status, moving: film, wave, .. } = self;
+        let hidden = self.covered() && !self.desk.editing && !RAISED.load(Relaxed);
+        let App { desk, st, scene, gpu, weather, ticked, screens, song, eased, status, wave, lyrics, .. } = self;
         let origin = desk.origin;
+        if st.widgets.iter().any(crate::lyrics::fits) {
+            let mut sings = desk.stand.step(seconds);
+            desk.stand.follow(lyrics, song.as_ref().filter(|_| st.lyrics.on), true);
+            sings |= desk.stand.line.moving() || desk.stand.how.moving();
+            if sings { moving = true; desk.stale_ones(st, crate::lyrics::fits) }
+        }
+
+        let flows = |w: &Widget| w.kind == Kind::System && w.flows;
+        if hidden || !st.widgets.iter().any(flows) { eased.hurry() }
+        if std::mem::take(&mut eased.fresh) { desk.stale_ones(st, |w| w.kind == Kind::System && !w.flows) }
+        if eased.on() {
+            // Quick arcs keep time with the screen. For slow ones it is enough to wake up when they are seen to move.
+            moving |= eased.next().is_some_and(|s| s < 0.02);
+            // Only where one of its rings changed.
+            let new = eased.news();
+            desk.stale_ones(st, |w| flows(w) && [w.cpu, w.gpu, w.memory, w.disk, w.down, w.up].iter().zip(new).any(|(shown, new)| *shown && new));
+        }
 
         for slot in &mut desk.slots {
             let Some(w) = st.widget(slot.id) else { continue };
             let mut again = false;
-            for i in 0..4 { again |= slot.place[i].step(seconds) }
+            let moved = slot.place[0].step(seconds) | slot.place[1].step(seconds);
+            for i in 2..4 { again |= slot.place[i].step(seconds) }
             let pressed = slot.pressed.step(seconds);
             let rising = slot.rise.step(seconds);
             // The slice of time only shows whole seconds, so nothing is drawn in between.
@@ -440,14 +484,15 @@ impl App {
             let shown = (desk.editing, slot.hover, if w.kind == Kind::Timer { desk.second } else { 0 });
             again |= pressed | rising | level | sway | slot.stale | (shown != slot.shown);
             moving |= slot.place.iter().any(Spring::moving) | pressed | rising | level | sway;
-            if film.film_plays() != slot.words.is_some() {
-                again = true;
-                if let Some(l) = slot.words.take() { l.remove(&slot.layer.visual) } else { slot.words = Layer::new(gpu, &slot.layer.visual).ok() }
+            // Where only something else shines through the glass, the words stay as they are.
+            if (std::mem::take(&mut slot.lit) | moved) && !again {
+                let r = slot.area();
+                again = !gpu.glaze(&mut slot.layer, scene, Some((r.x.round(), r.y.round())));
+                slot.layer.put(r.x.round() - origin.0, r.y.round() - origin.1);
             }
-            if again || slot.lit {
-                slot.lit = false;
+            if again {
                 slot.shown = shown;
-                if again { slot.stale = false }
+                slot.stale = false;
                 let r = slot.area();
                 // It stays in line with the wallpaper to the pixel.
                 let (x, y) = (r.x.round(), r.y.round());
@@ -456,18 +501,13 @@ impl App {
                 let round = radius(&shape, &scene.look);
                 let fx = Fx {
                     round: 0.0, month: desk.months.get(&w.id).copied().unwrap_or(0), photo: desk.photos.get(&w.picture).and_then(|p| p.1.as_ref()),
-                    song: song.as_ref(), cover: desk.cover.as_ref(), pulse: *pulse, battery: status.battery, icons: &desk.icons, bare: slot.words.is_some(),
+                    song: song.as_ref(), cover: desk.cover.as_ref(), words: Some((&*lyrics, &desk.stand)), pulse: if w.flows { eased.now } else { eased.to }, battery: status.battery, icons: &desk.icons, bare: false,
                     level: slot.level.at, poured: slot.poured.map(|p| p.0.elapsed().as_secs_f32()), rise: slot.rise.at, ticked,
                     weather: w.place.as_ref().and_then(|p| weather.iter().find(|f| f.place == *p)),
                 };
                 let (editing, press, hover, accent, id) = (desk.editing, slot.press.map(|i| (i, slot.pressed.at)), slot.hover, scene.accent, slot.id);
                 let mut zones = Vec::new();
-                if slot.words.is_some() {
-                    let photo = fx.photo.is_some();
-                    if again || w.glass != 3 && !photo { let _ = gpu.paint(&mut slot.layer, r.w.round() as u32, r.h.round() as u32, (x, y), slot.scale, scene, |p| faces::back(p, &shape, photo)); }
-                    if !again { continue }
-                }
-                let _ = gpu.paint(slot.words.as_mut().unwrap_or(&mut slot.layer), r.w.round() as u32, r.h.round() as u32, (x, y), slot.scale, scene, |p| {
+                let _ = gpu.paint(&mut slot.layer, r.w.round() as u32, r.h.round() as u32, (x, y), slot.scale, scene, |p| {
                     let all = rect(0.0, 0.0, dw, dh);
                     let inner = faces::whole(p, &shape, st, fx, if editing { None } else { hover }, if editing { None } else { press });
                     if !editing { zones = inner; return }
@@ -528,6 +568,8 @@ impl App {
         let screen = screens.iter().find(|s| s.main).unwrap_or(&screens[0]);
         let s = screen.scale;
         let shown = [desk.editing, desk.message.is_some()];
+        let bin = desk.held.as_ref().filter(|h| h.drag == Some(Drag::Move) && h.into.is_none()).map(|h| (true, desk.bars[0].area.has(h.now.0, h.now.1))).unwrap_or((false, false));
+        if bin != desk.bin { desk.bin = bin; desk.bars[0].stale = true }
         for (i, bar) in desk.bars.iter_mut().enumerate() {
             bar.up.goal = if shown[i] { 1.0 } else { 0.0 };
             let step = bar.up.step(seconds);
@@ -548,9 +590,15 @@ impl App {
                 let mut zones = Vec::new();
                 let message = desk.message.as_ref().map_or("", |m| m.0.as_str());
                 let _ = gpu.paint(&mut bar.layer, bar.area.w as u32, bar.area.h as u32, (bar.area.x, bar.area.y), s, scene, |p| {
-                    p.glass(rect(0.0, 0.0, w, h), h / 2.0, Behind::Frost, NONE);
+                    let binned = i == 0 && bin.0;
+                    p.glass(rect(0.0, 0.0, w, h), h / 2.0, Behind::Frost, if binned && bin.1 { alpha(accent, STAIN) } else { NONE });
                     let mut ui = Ui { p, zones: Vec::new(), hover, press, focus: None, accent };
-                    if i == 0 {
+                    if binned {
+                        let c = if bin.1 { on(accent) } else { white(0.9) };
+                        let long = ui.p.gpu.measure("Drop here to remove", BODY, w, 1).0;
+                        ui.p.icon(signs::REMOVE, (w - long) / 2.0 - 18.0, h / 2.0 - 12.0, 24.0, c);
+                        ui.p.text("Drop here to remove", (w - long) / 2.0 + 14.0, h / 2.0 - BODY.high() / 2.0, long + 4.0, BODY, c, Side::Left, 1);
+                    } else if i == 0 {
                         ui.pill(rect(8.0, 8.0, 100.0, 44.0), "Add", false, act(|a| a.open(Page::Add)));
                         ui.pill(rect(113.0, 8.0, 100.0, 44.0), "Settings", false, act(|a| a.open(Page::Settings)));
                         ui.pill(rect(218.0, 8.0, 100.0, 44.0), "Done", true, act(|a| a.edit(false)));
@@ -613,7 +661,7 @@ impl App {
         let (from, start) = (h.from, h.start);
         self.release(id);
         self.edit(true);
-        self.desk.held = Some(Held { id, since: Instant::now(), from, start, drag: Some(Drag::Move) });
+        self.desk.held = Some(Held { id, since: Instant::now(), from, now: from, start, drag: Some(Drag::Move), fresh: false, into: None });
         true
     }
 
@@ -630,7 +678,7 @@ impl App {
         // The button came up, or something took the mouse away in the middle of it.
         if let Some(h) = self.desk.held.take() {
             self.release(h.id);
-            if h.drag.is_some() { self.drop_it(h.id) }
+            if h.drag.is_some() { self.let_go(h) }
         }
     }
 
@@ -658,7 +706,7 @@ impl App {
                         let (id, from, start) = (h.id, h.from, h.start);
                         self.release(id);
                         // While editing, a widget comes along at once.
-                        self.desk.held = if self.desk.editing { Some(Held { id, since: Instant::now(), from, start, drag: Some(Drag::Move) }) } else { None };
+                        self.desk.held = if self.desk.editing { Some(Held { id, since: Instant::now(), from, now: from, start, drag: Some(Drag::Move), fresh: false, into: None }) } else { None };
                     }
                 }
             }
@@ -687,7 +735,7 @@ impl App {
                         self.desk.slots.push(s);
                         if let Some(at) = self.st.widgets.iter().position(|w| w.id == id) { let w = self.st.widgets.remove(at); self.st.widgets.push(w) }
                     }
-                    self.desk.held = Some(Held { id, since: Instant::now(), from: (x, y), start, drag: if size { Some(Drag::Size) } else { None } });
+                    self.desk.held = Some(Held { id, since: Instant::now(), from: (x, y), now: (x, y), start, fresh: false, into: None, drag: if size { Some(Drag::Size) } else { None } });
                 }
             }
             Mouse::Up => {
@@ -701,7 +749,7 @@ impl App {
                 }
                 if let Some(h) = self.desk.held.take() {
                     self.release(h.id);
-                    if h.drag.is_some() { self.drop_it(h.id) }
+                    if h.drag.is_some() { self.let_go(h) }
                     else if let Some(s) = slot.map(|i| &self.desk.slots[i]).filter(|s| s.id == h.id) {
                         let (lx, ly) = inside(s);
                         if let Some(z) = hit(&s.zones, lx, ly).filter(|z| Some(*z) == s.press) { go = Some(s.zones[z].act.clone()) }
@@ -712,12 +760,14 @@ impl App {
             Mouse::Middle => {}
             Mouse::Right => {
                 let id = slot.map(|i| self.desk.slots[i].id);
-                self.open_at(Page::Menu(id), x as i32, y as i32);
+                self.open_at(if id.is_some() || !self.st.right { Page::Menu(id) } else { Page::Land }, x as i32, y as i32);
             }
         }
     }
 
     fn drag(&mut self, x: f32, y: f32) {
+        if let Some(h) = &mut self.desk.held { h.now = (x, y) }
+        if self.over_bar(x, y) { return }
         let Some(h) = &self.desk.held else { return };
         let (id, start, drag) = (h.id, h.start, h.drag);
         let (dx, dy) = (x - h.from.0, y - h.from.1);
@@ -730,8 +780,12 @@ impl App {
             _ => start.moved(dx, dy),
         };
         for (spring, to) in self.desk.slots[i].place.iter_mut().zip([goal.x, goal.y, goal.w, goal.h]) { spring.jump(to) }
-        self.desk.slots[i].stale = true;
-        self.desk.ghosted = if self.st.snap { let (s, r, small) = self.landing(id, goal); Some(pixels(r, &s, small)) } else { None };
+        // Only what shines through its glass is another part of the wallpaper then.
+        if matches!(drag, Some(Drag::Size)) { self.desk.slots[i].stale = true } else { self.desk.slots[i].lit = true }
+        // Above the place that removes it, it gets small and lands nowhere.
+        let bin = drag == Some(Drag::Move) && self.desk.bars[0].area.has(x, y);
+        self.desk.slots[i].held.goal = if bin { 0.86 } else { 1.0 };
+        self.desk.ghosted = if self.st.snap && !bin { let (s, r, small) = self.landing(id, goal); Some(pixels(r, &s, small)) } else { None };
     }
 
     /// Where something that lies at [at] would come to rest: the screen, the place on it in dp, and how much smaller those are there.
@@ -751,6 +805,100 @@ impl App {
         let r = Grid::of((w, h)).free(r, &taken, least);
         (s, r, small)
     }
+
+    /// Above the bar a widget becomes what shows the same there, and the bar makes room for it. Tells whether it is there now.
+    fn over_bar(&mut self, x: f32, y: f32) -> bool {
+        let Some(h) = self.desk.held.as_ref().filter(|h| h.drag == Some(Drag::Move)) else { return false };
+        let (id, into) = (h.id, h.into);
+        let Some(part) = self.st.widget(id).and_then(|w| w.kind.part()) else { return false };
+        let on = |r: RECT| x >= r.left as f32 && x < r.right as f32 && y >= r.top as f32 && y < r.bottom as f32;
+        let who = self.bars().find(|b| self.st.bar.on && b.seen() && on(b.pill())).map(|b| b.who);
+        let into = match (who, into) {
+            (Some(who), into) => {
+                self.use_bar(who);
+                let mine = into.unwrap_or((part, !self.st.bar.has(part)));
+                if mine.1 { if !self.st.bar.has(part) { self.st.bar.put(part); self.bar.arranged() } self.steer_part(part, x, y) }
+                self.desk.ghosted = None;
+                Some(mine)
+            }
+            (None, Some((part, new))) => {
+                if new { self.st.bar.take(part) }
+                self.forget_part();
+                None
+            }
+            _ => return false,
+        };
+        if let Some(h) = &mut self.desk.held { h.into = into }
+        // The widget itself steps back meanwhile.
+        if let Some(s) = self.desk.slots.iter_mut().find(|s| s.id == id) { s.held.goal = if into.is_some() { 0.7 } else { 1.0 } }
+        into.is_some()
+    }
+
+    /// The button came up at the end of a drag.
+    fn let_go(&mut self, h: Held) {
+        let gone = if let Some((part, new)) = h.into {
+            if new { self.lay_part() }
+            self.desk.ghosted = None;
+            let Some(at) = self.st.widgets.iter().position(|w| w.id == h.id) else { return };
+            let w = self.st.widgets.remove(at);
+            if !h.fresh { self.tell(format!("{} is in the bar now", w.kind.name()), w, new.then_some(part)) }
+            true
+        } else if h.drag == Some(Drag::Move) && self.desk.bars[0].area.has(h.now.0, h.now.1) && self.desk.editing {
+            self.desk.ghosted = None;
+            if h.fresh { self.st.widgets.retain(|w| w.id != h.id) } else { self.remove(h.id) }
+            true
+        } else { false };
+        if gone { self.settle(false) } else { self.drop_it(h.id) }
+    }
+
+    /// Whatever is dragged goes back to where it came from.
+    fn put_back(&mut self) {
+        let Some(h) = self.desk.held.take().filter(|h| h.drag.is_some()) else { return };
+        self.desk.ghosted = None;
+        if let Some((part, new)) = h.into { if new { self.st.bar.take(part) } self.forget_part() }
+        self.release(h.id);
+        if h.fresh { self.st.widgets.retain(|w| w.id != h.id) }
+        self.settle(false);
+    }
+
+    /// A tile was dragged out of its page and is now what it stands for.
+    pub fn carry(&mut self, load: Load, x: f32, y: f32) {
+        self.panel_let_go();
+        match load {
+            Load::Part(part) => { self.st.bar.put(part); self.bar.arranged(); self.steer_part(part, x, y) }
+            Load::Widget(kind) => {
+                self.close_panel();
+                self.edit(true);
+                let id = self.add_at(kind, POINT { x: x as i32, y: y as i32 });
+                self.settle(false);
+                let Some(s) = self.desk.slots.iter_mut().find(|s| s.id == id) else { return };
+                let (w, h) = (s.place[2].goal, s.place[3].goal);
+                let start = rect(x - w / 2.0, y - h / 2.0, w, h);
+                for (spring, to) in s.place.iter_mut().zip([start.x, start.y, w, h]) { spring.jump(to) }
+                self.desk.held = Some(Held { id, since: Instant::now(), from: (x, y), now: (x, y), start, drag: Some(Drag::Move), fresh: true, into: None });
+            }
+        }
+        self.carries = Some(load);
+    }
+
+    pub fn carry_on(&mut self, kind: Mouse, x: f32, y: f32) {
+        let Some(load) = self.carries else { return };
+        if !matches!(kind, Mouse::Move | Mouse::Up) { return }
+        match load {
+            Load::Part(part) => if kind == Mouse::Move { self.steer_part(part, x, y) } else { self.lay_part() },
+            Load::Widget(_) => { let o = self.desk.origin; self.desk_mouse(kind, x - o.0, y - o.1) }
+        }
+        if kind == Mouse::Up { self.carries = None; self.panel.stale = true }
+    }
+
+    /// Escape while something is carried.
+    pub fn carry_back(&mut self) {
+        match self.carries.take() { Some(Load::Part(part)) => { self.st.bar.take(part); self.forget_part() } Some(Load::Widget(_)) => self.put_back(), None => {} }
+        self.panel.stale = true;
+    }
+
+    /// The mouse was taken away in the middle of it.
+    pub fn carry_lost(&mut self) { if let Some(Load::Part(_)) = self.carries { self.lay_part() } if self.carries.take().is_some() { self.panel.stale = true } }
 
     fn drop_it(&mut self, id: u32) {
         self.desk.ghosted = None;
@@ -803,6 +951,8 @@ impl App {
         let order = crate::tasks::order(self.desk.window);
         let lift = buried(&order, &mine.iter().map(|w| w.0 as isize).collect::<Vec<_>>());
         let level = level(&order, self.desk.window.0 as isize, RAISED.load(Relaxed));
+        // While they are arranged, the widgets lie above the programs on purpose.
+        if self.desk.editing && level != Level::Up { return }
         // A program is in use, but the desktop is still above it: Windows is just putting the desktop back.
         let front = unsafe { GetForegroundWindow() }.0 as isize;
         let wall = level == Level::Up && (late || !order.iter().any(|o| o.0 == front && o.1 == crate::tasks::Kin::Other));
@@ -831,6 +981,13 @@ impl App {
 
     /// The window of the live wallpaper, while there is one.
     fn film_window(&self) -> Option<HWND> { (WALL.load(Relaxed) != 0).then_some(self.moving.window) }
+
+    /// The widgets in front of all programs, and the rest of Yugen in front of the widgets.
+    fn show_all(&mut self) {
+        self.lift();
+        let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        for w in self.bars().map(|b| b.window).chain([self.isle.window, self.panel.window, self.start.window, self.find.window]).collect::<Vec<_>>() { unsafe { let _ = SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, still); let _ = SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, still); } }
+    }
 
     fn lift(&mut self) {
         RAISED.store(true, Relaxed);

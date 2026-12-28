@@ -32,17 +32,29 @@ impl Scene {
     pub fn empty(look: Look) -> Scene { Scene { area: rect(0.0, 0.0, 1.0, 1.0), clear: None, frost: None, accent: rgb(crate::store::PURPLE, 1.0), natural: rgb(crate::store::PURPLE, 1.0), dim: 1.0, look } }
 
     pub fn new(gpu: &Gpu, raw: &Raw, look: Look) -> Result<Scene> {
+        let clear = if raw.pixels.is_empty() { None } else { Some(gpu.picture(raw.cw as u32, raw.ch as u32, &raw.pixels)?) };
+        Ok(Scene::of(raw, clear, gpu.picture(raw.fw as u32, raw.fh as u32, &raw.frost)?, look))
+    }
+
+    /// For what lies behind a pane and is another picture all the time. The memory of the one from [before] is used again.
+    pub fn next(gpu: &Gpu, raw: &Raw, look: Look, before: Option<Scene>) -> Result<Scene> {
+        let (clear, frost) = before.map_or((None, None), |b| (b.clear, b.frost));
+        let clear = if raw.pixels.is_empty() { None } else { Some(gpu.moving_picture(clear, raw.cw as u32, raw.ch as u32, &raw.pixels)?) };
+        Ok(Scene::of(raw, clear, gpu.moving_picture(frost, raw.fw as u32, raw.fh as u32, &raw.frost)?, look))
+    }
+
+    fn of(raw: &Raw, clear: Option<ID3D11ShaderResourceView>, frost: ID3D11ShaderResourceView, look: Look) -> Scene {
         let mut scene = Scene {
             area: rect(raw.x as f32, raw.y as f32, raw.w as f32, raw.h as f32),
-            clear: if raw.pixels.is_empty() { None } else { Some(gpu.picture(raw.cw as u32, raw.ch as u32, &raw.pixels)?) },
-            frost: Some(gpu.picture(raw.fw as u32, raw.fh as u32, &raw.frost)?),
+            clear,
+            frost: Some(frost),
             accent: raw.accent,
             natural: raw.accent,
             dim: raw.dim,
             look: Look::default(),
         };
         scene.set(look);
-        Ok(scene)
+        scene
     }
 
     /// Everything of a look that needs no new pictures.
@@ -91,6 +103,27 @@ pub fn picture(file: &str, w: i32, h: i32, look: &Look) -> Option<Raw> {
     Some(made(all, pixels, look, true))
 }
 
+/// The same with a picture that was read already. It fills the screen, and what is too much is cut off.
+pub fn filled((pw, ph, from): &crate::index::Picture, w: i32, h: i32, look: &Look) -> (Raw, crate::index::Picture) {
+    let (pw, ph, wide, high) = (*pw as usize, *ph as usize, w.max(1) as usize, h.max(1) as usize);
+    let by = (pw as f32 / wide as f32).min(ph as f32 / high as f32);
+    let (left, top) = ((pw as f32 - wide as f32 * by) / 2.0, (ph as f32 - high as f32 * by) / 2.0);
+    let spot = |n: usize, from: f32, most: usize| { let at = ((n as f32 + 0.5) * by + from - 0.5).clamp(0.0, most as f32 - 1.0); (at as usize, (at as usize + 1).min(most - 1), at.fract()) };
+    let mut pixels = Vec::with_capacity(wide * high * 4);
+    for y in 0..high {
+        let (y0, y1, fy) = spot(y, top, ph);
+        for x in 0..wide {
+            let (x0, x1, fx) = spot(x, left, pw);
+            for c in 0..4 {
+                let at = |x: usize, y: usize| from[(y * pw + x) * 4 + c] as f32;
+                let (a, b) = (at(x0, y0) + (at(x1, y0) - at(x0, y0)) * fx, at(x0, y1) + (at(x1, y1) - at(x0, y1)) * fx);
+                pixels.push((a + (b - a) * fy).round() as u8);
+            }
+        }
+    }
+    (made(RECT { left: 0, top: 0, right: w, bottom: h }, pixels.clone(), look, true), (wide as u32, high as u32, pixels))
+}
+
 /// Takes a while, so not for the thread that draws. [all] is the area of all screens together, [clear] whether there is any clear glass.
 pub fn read(all: RECT, look: &Look, clear: bool) -> Raw {
     let (w, h) = ((all.right - all.left).max(1) as usize, (all.bottom - all.top).max(1) as usize);
@@ -135,7 +168,22 @@ pub fn coarse(by: f32) -> u32 { ((reach(by) / 1.5) as u32).clamp(2, 8) }
 pub fn small(w: usize, h: usize) -> (usize, usize) { ((w / SHRINK).max(1), (h / SHRINK).max(1)) }
 
 /// A part of the screen with whatever is there, ready for glass.
-pub fn behind(a: RECT, pixels: &[u8], look: &Look) -> Raw { made(a, pixels.to_vec(), look, look.glass == Glass::Liquid) }
+pub fn behind(a: RECT, pixels: &[u8], look: &Look) -> Raw {
+    let (w, h) = ((a.right - a.left).max(1) as usize, (a.bottom - a.top).max(1) as usize);
+    let f = frost(pixels, w, h, look.blur);
+    let (cw, ch, pixels) = if look.glass != Glass::Liquid { (0, 0, Vec::new()) } else if look.haze > 0.01 { haze(pixels, w, h, look.haze) } else {
+        let mut copy = SPARE.lock().unwrap().pop().unwrap_or_default();
+        copy.clear();
+        copy.extend_from_slice(pixels);
+        (w, h, copy)
+    };
+    Raw { x: a.left, y: a.top, w, h, pixels, cw, ch, fw: f.0, fh: f.1, frost: f.2, accent: f.3, dim: f.4 }
+}
+
+/// Memory of pictures that were used, for the next ones. Many times a second it is quicker than asking Windows for more.
+static SPARE: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+pub fn used(raw: Raw) { let mut spare = SPARE.lock().unwrap(); if spare.len() < 2 && !raw.pixels.is_empty() { spare.push(raw.pixels) } }
+pub fn no_spare() { SPARE.lock().unwrap().clear() }
 
 /// The same from a picture of half the size, for a whole desktop that moves.
 pub fn behind_half(a: RECT, pixels: Vec<u8>, w: usize, h: usize, look: &Look) -> Raw {
@@ -166,22 +214,34 @@ fn haze(pixels: &[u8], w: usize, h: usize, by: f32) -> (usize, usize, Vec<u8>) {
 
 fn hazed(pixels: &[u8], w: usize, h: usize, far: f32, k: usize) -> (usize, usize, Vec<u8>) {
     let (cw, ch) = ((w / k).max(1), (h / k).max(1));
-    let mut out = vec![255u8; cw * ch * 4];
     let radius = (((4.0 * (far / k as f32).powi(2) + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as usize;
-    for c in 0..3 {
-        let mut values = vec![0f32; cw * ch];
-        for y in 0..ch { for x in 0..cw {
-            let mut sum = 0u32;
-            for yy in y * k..(y + 1) * k { for xx in x * k..(x + 1) * k { sum += pixels[(yy.min(h - 1) * w + xx.min(w - 1)) * 4 + c] as u32 } }
-            values[y * cw + x] = sum as f32 / (k * k) as f32;
-        } }
-        for _ in 0..3 {
-            blur(&mut values, ch, cw, 1, cw, radius);
-            blur(&mut values, cw, ch, cw, 1, radius);
-        }
-        for (p, v) in out.chunks_exact_mut(4).zip(&values) { p[c] = v.round().min(255.0) as u8 }
-    }
+    // With a side that is known beforehand, several squares are worked out at once.
+    let mut values = match k { 2 => squares(pixels, w, h, 2), 3 => squares(pixels, w, h, 3), 4 => squares(pixels, w, h, 4), _ => squares(pixels, w, h, k) };
+    for _ in 0..3 { blur(&mut values, cw, radius) }
+    let mut out = vec![255u8; cw * ch * 4];
+    // The fourth is that of the picture, which means nothing there.
+    // Safe because the middle of bytes is never more than a byte. Rust would look at each number otherwise, which takes longest of all.
+    for (to, v) in out.iter_mut().zip(values.as_flattened()) { *to = unsafe { (*v + 0.5).to_int_unchecked::<i32>() } as u8 }
+    for p in out.chunks_exact_mut(4) { p[3] = 255 }
     (cw, ch, out)
+}
+
+/// The middle of each square of [k] by [k] pixels. The lines are added up first, all of a line at once.
+#[inline(always)]
+fn squares(pixels: &[u8], w: usize, h: usize, k: usize) -> Vec<[f32; 4]> {
+    let (cw, ch) = ((w / k).max(1), (h / k).max(1));
+    // Only a picture smaller than one such square has fewer pixels than are asked for.
+    let k_wide = k.min(w);
+    let part = 1.0 / (k_wide * k) as f32;
+    let mut values = Vec::with_capacity(cw * ch);
+    let (mut sums, mut lights) = (vec![0u16; cw * k_wide * 4], vec![[0f32; 4]; cw * k_wide]);
+    for y in 0..ch {
+        sums.fill(0);
+        for yy in y * k..(y + 1) * k { for (sum, p) in sums.iter_mut().zip(&pixels[yy.min(h - 1) * w * 4..]) { *sum += *p as u16 } }
+        for (to, sum) in lights.as_flattened_mut().iter_mut().zip(&sums) { *to = *sum as f32 * part }
+        values.extend(lights.chunks_exact(k_wide).map(|s| { let mut sum = s[0]; for p in &s[1..] { for c in 0..4 { sum[c] += p[c] } } sum }));
+    }
+    values
 }
 
 /// Whether [now] needs other pictures than [before].
@@ -272,7 +332,13 @@ fn scale(position: DESKTOP_WALLPAPER_POSITION, pw: f32, ph: f32, w: f32, h: f32)
     }
 }
 
-fn light(p: &[u8]) -> f32 { (0.299 * p[2] as f32 + 0.587 * p[1] as f32 + 0.114 * p[0] as f32) / 255.0 }
+#[inline(always)]
+fn light(p: &[u8]) -> f32 {
+    // Taken apart from one number, so that several pixels can be worked out at once.
+    let all = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+    let part = |by: u32| (all >> by & 255) as i32 as f32;
+    (0.299 * part(16) + 0.587 * part(8) + 0.114 * part(0)) / 255.0
+}
 
 type Frost = (usize, usize, Vec<u8>, Color, f32);
 
@@ -280,22 +346,26 @@ type Frost = (usize, usize, Vec<u8>, Color, f32);
 fn frost(pixels: &[u8], w: usize, h: usize, by: f32) -> Frost {
     let (fw, fh) = self::small(w, h);
     let mut small = vec![0u8; fw * fh * 4];
-    let mut busy = vec![0f32; fw * fh];
+    // How bright each pixel of every other line is. All of a line at once is much quicker than one by one.
+    let mut lights: Vec<f32> = Vec::new();
     for y in 0..fh {
+        let (y0, y1) = (y * h / fh, ((y + 1) * h / fh).max(y * h / fh + 1));
+        lights.clear();
+        for yy in (y0..y1).step_by(2) { lights.extend(pixels[yy * w * 4..][..w * 4].chunks_exact(4).map(light)) }
         for x in 0..fw {
-            let (x0, x1, y0, y1) = (x * w / fw, ((x + 1) * w / fw).max(x * w / fw + 1), y * h / fh, ((y + 1) * h / fh).max(y * h / fh + 1));
-            let mut sum = [0u32; 3];
-            for yy in y0..y1 { for p in pixels[(yy * w + x0) * 4..(yy * w + x1) * 4].chunks_exact(4) { for c in 0..3 { sum[c] += p[c] as u32 } } }
+            let (x0, x1) = (x * w / fw, ((x + 1) * w / fw).max(x * w / fw + 1));
+            let mut sum = [0u32; 4];
+            for yy in y0..y1 { for p in pixels[(yy * w + x0) * 4..(yy * w + x1) * 4].chunks_exact(4) { for c in 0..4 { sum[c] += p[c] as u32 } } }
             let n = ((x1 - x0) * (y1 - y0)) as u32;
-            for c in 0..3 { small[(y * fw + x) * 4 + c] = (sum[c] / n) as u8 }
+            let to = &mut small[(y * fw + x) * 4..][..4];
+            for c in 0..3 { to[c] = (sum[c] / n) as u8 }
             // How far the light of each pixel is from the light around it. Every other line is enough.
-            let middle = light(&small[(y * fw + x) * 4..]);
+            let middle = light(to);
             let (mut far, mut count) = (0.0, 0.0);
-            for yy in (y0..y1).step_by(2) { for p in pixels[(yy * w + x0) * 4..(yy * w + x1) * 4].chunks_exact(4) { far += (light(p) - middle).abs(); count += 1.0 } }
-            busy[y * fw + x] = far / count;
+            for line in lights.chunks_exact(w) { for l in &line[x0..x1] { far += (l - middle).abs() } count += (x1 - x0) as f32 }
+            to[3] = (far / count * 255.0).min(255.0) as u8;
         }
     }
-    for (p, b) in small.chunks_exact_mut(4).zip(&busy) { p[3] = (b * 255.0).min(255.0) as u8 }
     let s = soft(small, fw, fh, by);
     (fw, fh, s.pixels, s.accent, s.dim)
 }
@@ -305,16 +375,13 @@ pub struct Soft { pub w: usize, pub h: usize, pub pixels: Vec<u8>, pub accent: C
 
 /// Makes frost of a small picture whose alpha says how busy it is there.
 pub fn soft(mut small: Vec<u8>, fw: usize, fh: usize, by: f32) -> Soft {
-    let mut busy: Vec<f32> = small.chunks_exact(4).map(|p| p[3] as f32).collect();
+    let mut busy: Vec<[f32; 1]> = small.chunks_exact(4).map(|p| [p[3] as f32]).collect();
     let average = small.chunks_exact(4).map(light).sum::<f32>() / (fw * fh) as f32;
     let accent = accent(&small);
     let most = if average > GLASS { GLASS / average } else { 2.2 };
     soften(&mut small, fw, fh, (3.0 + 33.0 * by * by).round() as usize, most);
-    for _ in 0..2 {
-        blur(&mut busy, fh, fw, 1, fw, 5);
-        blur(&mut busy, fw, fh, fw, 1, 5);
-    }
-    for (p, b) in small.chunks_exact_mut(4).zip(&busy) { p[3] = b.min(255.0) as u8 }
+    for _ in 0..2 { blur(&mut busy, fw, 5) }
+    for (p, b) in small.chunks_exact_mut(4).zip(&busy) { p[3] = b[0].min(255.0) as u8 }
     Soft { w: fw, h: fh, pixels: small, accent, dim: most.min(1.0) }
 }
 
@@ -349,40 +416,135 @@ pub fn hsl(h: f32, s: f32, l: f32) -> Color {
 
 /// Three box blurs look like a real one, and share [reach] between them. Then dark pictures are lifted so the glass can glow.
 fn soften(pixels: &mut [u8], w: usize, h: usize, reach: usize, most: f32) {
-    let mut channels: Vec<Vec<f32>> = (0..3).map(|c| pixels.chunks_exact(4).map(|p| p[c] as f32).collect()).collect();
-    for values in &mut channels {
-        for i in 0..3 {
-            blur(values, h, w, 1, w, (reach + i) / 3);
-            blur(values, w, h, w, 1, (reach + i) / 3);
-        }
-    }
-    let mut lights: Vec<f32> = (0..w * h).map(|i| channels[0][i].max(channels[1][i]).max(channels[2][i])).collect();
-    lights.sort_by(f32::total_cmp);
-    let lift = (165.0 / lights[(lights.len() as f32 * 0.95) as usize].max(1.0)).clamp(most.min(1.0), most);
-    for (i, p) in pixels.chunks_exact_mut(4).enumerate() {
-        let bright = (0.299 * channels[2][i] + 0.587 * channels[1][i] + 0.114 * channels[0][i]) * lift / 255.0;
+    let mut values: Vec<[f32; 4]> = pixels.chunks_exact(4).map(|p| [p[0] as f32, p[1] as f32, p[2] as f32, 0.0]).collect();
+    for i in 0..3 { blur(&mut values, w, (reach + i) / 3) }
+    let mut lights: Vec<f32> = values.iter().map(|v| v[0].max(v[1]).max(v[2])).collect();
+    let at = (lights.len() as f32 * 0.95) as usize;
+    let lift = (165.0 / lights.select_nth_unstable_by(at, f32::total_cmp).1.max(1.0)).clamp(most.min(1.0), most);
+    debug_assert_eq!(values.len(), w * h);
+    for (v, p) in values.iter().zip(pixels.chunks_exact_mut(4)) {
+        let bright = (0.299 * v[2] + 0.587 * v[1] + 0.114 * v[0]) * lift / 255.0;
         let held = if bright > BRIGHT { lift * (BRIGHT + (bright - BRIGHT) * 0.3) / bright } else { lift };
-        for c in 0..3 { p[c] = (channels[c][i] * held).min(255.0) as u8 }
+        for c in 0..3 { p[c] = (v[c] * held).min(255.0) as u8 }
         p[3] = 255;
     }
 }
 
-fn blur(values: &mut [f32], lines: usize, length: usize, step: usize, next: usize, radius: usize) {
-    let mut line = vec![0f32; length];
-    for n in 0..lines {
-        let start = n * next;
-        for i in 0..length { line[i] = values[start + i * step] }
-        let mut sum: f32 = (0..=2 * radius).map(|i| line[i.saturating_sub(radius).min(length - 1)]).sum();
-        for i in 0..length {
-            values[start + i * step] = sum / (2 * radius + 1) as f32;
-            sum += line[(i + radius + 1).min(length - 1)] - line[i.saturating_sub(radius)];
+/// Along the lines and then across them. The sum of the pixels around only takes one in and lets one go at each step, for all [N]
+/// colours at once, and across the lines for a whole line at once.
+fn blur<const N: usize>(values: &mut [[f32; N]], w: usize, radius: usize) {
+    let (h, part) = (values.len() / w, 1.0 / (2 * radius + 1) as f32);
+    let mut line = vec![[0f32; N]; w];
+    for row in values.chunks_exact_mut(w) {
+        line.copy_from_slice(row);
+        // So few neighbours are quicker added up anew, for many pixels at once.
+        if radius == 1 && w > 2 {
+            third(row[1..w - 1].as_flattened_mut(), line.as_flattened(), line[1..].as_flattened(), line[2..].as_flattened());
+            for (at, a, b) in [(0, 0, 1), (w - 1, w - 1, w - 2)] { for c in 0..N { row[at][c] = (line[a][c] * 2.0 + line[b][c]) * part } }
+            continue;
         }
+        let mut sum = [0f32; N];
+        for i in 0..=2 * radius { let v = line[i.saturating_sub(radius).min(w - 1)]; for c in 0..N { sum[c] += v[c] } }
+        let mut step = |to: &mut [f32; N], comes: &[f32; N], goes: &[f32; N]| for c in 0..N { to[c] = sum[c] * part; sum[c] += comes[c] - goes[c] };
+        // Only at the ends of the line there is anything to watch out for.
+        let from = radius.min(w);
+        let to = w.saturating_sub(radius + 1).max(from);
+        for i in 0..from { step(&mut row[i], &line[(i + radius + 1).min(w - 1)], &line[0]) }
+        for ((to, comes), goes) in row[from..to].iter_mut().zip(&line[(from + radius + 1).min(w)..]).zip(&line[..]) { step(to, comes, goes) }
+        for i in to..w { step(&mut row[i], &line[w - 1], &line[i.saturating_sub(radius)]) }
     }
+    if radius == 1 && h > 1 {
+        // Of what is written over, only the line above is needed again.
+        let mut above = values[..w].to_vec();
+        for y in 0..h {
+            let (now, below) = values[y * w..].split_at_mut(w);
+            line.copy_from_slice(now);
+            third(now.as_flattened_mut(), above.as_flattened(), line.as_flattened(), if y + 1 < h { below[..w].as_flattened() } else { line.as_flattened() });
+            std::mem::swap(&mut above, &mut line);
+        }
+        return;
+    }
+    let before = values.to_vec();
+    let row = |y: usize| before[y.min(h - 1) * w..][..w].as_flattened();
+    let mut sums = vec![0f32; w * N];
+    for i in 0..=2 * radius { for (s, v) in sums.iter_mut().zip(row(i.saturating_sub(radius))) { *s += v } }
+    for (y, to) in values.chunks_exact_mut(w).enumerate() {
+        for (((to, sum), comes), goes) in to.as_flattened_mut().iter_mut().zip(&mut sums).zip(row(y + radius + 1)).zip(row(y.saturating_sub(radius))) { *to = *sum * part; *sum += comes - goes }
+    }
+}
+
+/// What lies in the middle of three. All of them are cut to one length first, so the compiler can take several numbers at once.
+fn third(to: &mut [f32], a: &[f32], b: &[f32], c: &[f32]) {
+    let n = to.len();
+    let (a, b, c) = (&a[..n], &b[..n], &c[..n]);
+    for i in 0..n { to[i] = (a[i] + b[i] + c[i]) * (1.0 / 3.0) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same said as simply as possible.
+    fn blur_slowly(values: &mut [f32], lines: usize, length: usize, step: usize, next: usize, radius: usize) {
+        for n in 0..lines {
+            let line: Vec<f32> = (0..length).map(|i| values[n * next + i * step]).collect();
+            for i in 0..length {
+                let sum: f32 = (0..=2 * radius).map(|k| line[(i + k).saturating_sub(radius).min(length - 1)]).sum();
+                values[n * next + i * step] = sum / (2 * radius + 1) as f32;
+            }
+        }
+    }
+
+    #[test]
+    fn quick_haze_is_the_same_haze() {
+        for (w, h) in [(61, 38), (200, 9), (5, 40), (1, 1), (3, 2), (8, 8)] {
+            let pixels: Vec<u8> = (0..w * h * 4).map(|i| (i * 7919 % 256) as u8).collect();
+            for by in [0.02, 0.06, 0.3, 0.6, 1.0] {
+                let (k, far) = (coarse(by) as usize, reach(by));
+                let (cw, ch, quick) = hazed(&pixels, w, h, far, k);
+                assert_eq!((cw, ch, quick.len()), ((w / k).max(1), (h / k).max(1), cw * ch * 4));
+                let radius = (((4.0 * (far / k as f32).powi(2) + 1.0).sqrt() - 1.0) / 2.0).round().max(1.0) as usize;
+                for c in 0..3 {
+                    let mut slow: Vec<f32> = (0..cw * ch).map(|i| {
+                        let all: Vec<f32> = (0..k * k).map(|n| (i % cw * k + n % k, i / cw * k + n / k)).filter(|p| p.0 < w).map(|(x, y)| pixels[(y.min(h - 1) * w + x) * 4 + c] as f32).collect();
+                        all.iter().sum::<f32>() / all.len() as f32
+                    }).collect();
+                    for _ in 0..3 { blur_slowly(&mut slow, ch, cw, 1, cw, radius); blur_slowly(&mut slow, cw, ch, cw, 1, radius) }
+                    assert!(slow.iter().zip(quick.chunks_exact(4)).all(|(s, q)| (s - q[c] as f32).abs() < 0.51 && q[3] == 255), "{w} {h} {by} {c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "only says how long it takes"]
+    fn how_quick_haze_is() {
+        let pixels: Vec<u8> = (0..1920 * 160 * 4).map(|i| (i * 7919 % 256) as u8).collect();
+        // The quickest of many, because the computer has other things to do as well.
+        let time = |what: &str, f: &mut dyn FnMut()| println!("{what}: {:.2} ms", (0..200).map(|_| { let start = std::time::Instant::now(); f(); start.elapsed() }).min().unwrap().as_secs_f32() * 1e3);
+        for by in [0.06, 0.3, 1.0] { time(&format!("haze {by}"), &mut || { std::hint::black_box(haze(&pixels, 1920, 160, by)); }) }
+        let mut values = squares(&pixels, 1920, 160, 2);
+        time("only the squares", &mut || { std::hint::black_box(squares(&pixels, 1920, 160, 2)); });
+        time("only one blur of 1", &mut || blur(std::hint::black_box(&mut values), 960, 1));
+        time("only one blur of 3", &mut || blur(std::hint::black_box(&mut values), 960, 3));
+        time("frost", &mut || { std::hint::black_box(frost(&pixels, 1920, 160, 0.4)); });
+    }
+
+    #[test]
+    fn a_quick_blur_is_the_same_blur() {
+        let (w, h) = (37, 23);
+        let from: Vec<[f32; 4]> = (0..w * h).map(|i| [0, 1, 2, 3].map(|c| (i * 7919 + c * 104729) as f32 % 251.0)).collect();
+        for radius in [0, 1, 4, 12, 40] {
+            let mut quick = from.clone();
+            blur(&mut quick, w, radius);
+            for c in 0..4 {
+                let mut slow: Vec<f32> = from.iter().map(|v| v[c]).collect();
+                blur_slowly(&mut slow, h, w, 1, w, radius);
+                blur_slowly(&mut slow, w, h, w, 1, radius);
+                assert!(quick.iter().zip(&slow).all(|(q, s)| (q[c] - s).abs() < 0.01), "{radius} {c}");
+            }
+        }
+    }
 
     fn plain(b: u8, g: u8, r: u8) -> Vec<u8> { [b, g, r, 255].repeat(200 * 100) }
 

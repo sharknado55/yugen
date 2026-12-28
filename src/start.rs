@@ -266,6 +266,9 @@ impl App {
         s.up.shut();
         s.turn += 1;
         s.drop.go(s.home);
+        // Often it is opened again at once, and reading them takes longer than all the rest.
+        let turn = s.turn;
+        self.after(15_000, act(move |a| if a.start.turn == turn && !a.start.open { a.start.icons.clear() }));
         self.bar.stale = true;
     }
 
@@ -659,7 +662,6 @@ impl App {
         if !s.open && s.up.at < 0.02 && s.drop.left() < 4.0 {
             s.up.jump(0.0);
             // Nothing of it stays in memory while it is closed.
-            s.icons.clear();
             s.hits.clear();
             s.files.clear();
             s.zones.clear();

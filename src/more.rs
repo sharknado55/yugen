@@ -306,13 +306,78 @@ pub fn photo(ui: &mut Ui, w: &Widget, fx: &Fx, round: f32) {
 }
 
 pub fn music(ui: &mut Ui, w: &Widget, fx: &Fx, round: f32) {
-    let small = w.h < 130.0;
-    let pad = if small { 12.0 } else { 18.0 };
     let Some(song) = fx.song else {
+        let pad = if w.h < 130.0 { 12.0 } else { 18.0 };
         ui.p.icon(signs::MUSIC, pad + 4.0, w.h / 2.0 - 14.0, 28.0, bright(ui.accent));
-        ui.p.text("Nothing is playing", pad + 46.0, w.h / 2.0 - BODY.high() / 2.0, w.w - pad - 60.0, BODY, SOFT, Side::Left, 1);
+        ui.p.text("Nothing is playing", pad + 46.0, w.h / 2.0 - BODY.high() / 2.0, w.w - pad - 60.0, BODY, SOFT, Side::Left, 2);
         return;
     };
+    let words = fx.words.filter(|_| crate::lyrics::fits(w));
+    let how = words.map_or(0.0, |(_, s)| s.how.at.clamp(0.0, 1.0));
+    let base = ui.p.fade;
+    // One goes while the other comes. Only what is seen can be clicked.
+    if how < 0.6 {
+        ui.p.fade = base * (1.0 - how * 1.8).clamp(0.0, 1.0);
+        player(ui, w, song, fx, round);
+        if how > 0.5 { ui.zones.clear() }
+    }
+    if let Some((lyrics, stand)) = words.filter(|_| how > 0.4) {
+        ui.p.fade = base * ((how - 0.4) * 1.7).clamp(0.0, 1.0);
+        let before = ui.zones.len();
+        singer(ui, w, song, fx, round, lyrics, stand);
+        if how <= 0.5 { ui.zones.truncate(before) }
+    }
+    ui.p.fade = base;
+}
+
+/// The three buttons, side by side.
+fn buttons(ui: &mut Ui, x: f32, y: f32, size: f32, playing: bool) {
+    ui.bare(rect(x, y, size, size), signs::LAST, act(|_| media::ask(Ask::Last)));
+    ui.round(rect(x + size + 4.0, y, size, size), if playing { signs::PAUSE } else { signs::PLAY }, act(|_| media::ask(Ask::Toggle)));
+    ui.bare(rect(x + 2.0 * (size + 4.0), y, size, size), signs::NEXT, act(|_| media::ask(Ask::Next)));
+}
+
+/// The song with its words: the cover and the name on the left, the words on the right and the buttons below. A narrow one has the
+/// name above the words.
+fn singer(ui: &mut Ui, w: &Widget, song: &crate::media::Song, fx: &Fx, round: f32, lyrics: &crate::lyrics::Lyrics, stand: &crate::lyrics::Stand) {
+    let pad = if w.w.min(w.h) < 200.0 { 13.0 } else { 18.0 };
+    let (wide, bold) = (w.w - 2.0 * pad, |s: f32| Style(s, 700.0, -0.01, 1.25));
+    let size = if w.h < 200.0 { 32.0 } else { 42.0 };
+    let low = w.h - pad - size + 3.0;
+    buttons(ui, (w.w - 3.0 * size - 8.0) / 2.0, low, size, song.playing);
+    let room = low - 8.0 - pad;
+    let sheet = if w.w < 270.0 {
+        let side = 34.0;
+        crate::player::sleeve(ui.p, fx.cover, rect(pad, pad, side, side), (round - pad).clamp(8.0, 12.0));
+        ui.p.text(&song.title, pad + side + 10.0, pad - 1.0, wide - side - 10.0, bold(15.0), white(1.0), Side::Left, 1);
+        ui.p.text(&song.artist, pad + side + 10.0, pad + 17.0, wide - side - 10.0, SMALL.size(13.0), SOFT, Side::Left, 1);
+        rect(pad, pad + side + 5.0, wide, room - side - 3.0)
+    } else {
+        // As large as the names below leave it, and never more than its part of the width.
+        let (title, artist) = (bold(if room > 170.0 { 17.0 } else { 15.0 }), SMALL.size(if room > 170.0 { 15.0 } else { 13.0 }));
+        let named = title.high() + artist.high() + 6.0;
+        let side = (room - named).min(wide * 0.42).max(40.0);
+        let column = side.max((wide * 0.34).min(170.0));
+        let y = pad + (room - side - named) / 2.0;
+        crate::player::sleeve(ui.p, fx.cover, rect(pad + (column - side) / 2.0, y, side, side), (round - pad).clamp(8.0, side / 4.0));
+        ui.p.text(&song.title, pad, y + side + 6.0, column, title, white(1.0), Side::Middle, 1);
+        ui.p.text(&song.artist, pad, y + side + 6.0 + title.high(), column, artist, SOFT, Side::Middle, 1);
+        let x = pad + column + 18.0;
+        rect(x, pad - 4.0, w.w - pad - x, room + 6.0)
+    };
+    let letters = (sheet.w * 0.072).clamp(14.0, 26.0).min(sheet.h / 3.6).max(13.0);
+    let (hover, press, focus, accent) = (ui.hover, ui.press, ui.focus, ui.accent);
+    let zones = &mut ui.zones;
+    ui.p.clipped(sheet, |p| {
+        let mut inner = Ui { p, zones: std::mem::take(zones), hover, press, focus, accent };
+        crate::lyrics::sheet(&mut inner, sheet, lyrics, stand.line.at, letters, Side::Left, song.time.seeks);
+        *zones = inner.zones;
+    });
+}
+
+fn player(ui: &mut Ui, w: &Widget, song: &crate::media::Song, fx: &Fx, round: f32) {
+    let small = w.h < 130.0;
+    let pad = if small { 12.0 } else { 18.0 };
     let tall = w.h > w.w * 0.85;
     let side = if tall { (w.w - 2.0 * pad).min(w.h - 2.0 * pad - 112.0).max(40.0) } else { w.h - 2.0 * pad };
     let cover = rect(if tall { (w.w - side) / 2.0 } else { pad }, pad, side, side);
@@ -331,34 +396,66 @@ pub fn music(ui: &mut Ui, w: &Widget, fx: &Fx, round: f32) {
     if !inline && w.h < words + size + 12.0 { return }
     let all = 3.0 * size + 8.0;
     let (bx, by) = if inline { (w.w - pad - all, (w.h - size) / 2.0) } else { (if tall { (w.w - all) / 2.0 } else { x - 8.0 }, y + words + 8.0) };
-    ui.bare(rect(bx, by, size, size), signs::LAST, act(|_| media::ask(Ask::Last)));
-    ui.round(rect(bx + size + 4.0, by, size, size), if song.playing { signs::PAUSE } else { signs::PLAY }, act(|_| media::ask(Ask::Toggle)));
-    ui.bare(rect(bx + 2.0 * (size + 4.0), by, size, size), signs::NEXT, act(|_| media::ask(Ask::Next)));
+    buttons(ui, bx, by, size, song.playing);
+}
+
+/// The smallest ring that a number still fits into.
+const SMALLEST: f32 = 19.0;
+
+/// How [many] rings lie on a widget: in how many columns, how large, the room of each, and whether their names have room.
+/// Large rings count, but so do full rows: four are two and two, not three and one.
+fn rings(w: f32, h: f32, many: usize) -> (usize, f32, f32, f32, bool) {
+    let size = |cols: usize| {
+        let (cw, ch) = ((w - 24.0) / cols as f32, (h - 24.0) / many.div_ceil(cols) as f32);
+        let named = ch > 100.0 && cw > 62.0;
+        (cols, ((cw - 12.0).min(ch - if named { 30.0 } else { 8.0 }) / 2.0).min(58.0), cw, ch, named)
+    };
+    let worth = |s: &(usize, f32, f32, f32, bool)| {
+        let gaps = (s.0 - many % s.0) % s.0;
+        if s.1 < SMALLEST { s.1 - 100.0 } else { s.1 * (1.0 - 0.15 * gaps as f32 / s.0 as f32) }
+    };
+    (1..=many).map(size).max_by(|a, b| worth(a).total_cmp(&worth(b))).unwrap()
 }
 
 pub fn system(ui: &mut Ui, w: &Widget, fx: &Fx, round: f32) {
     let s = fx.pulse;
-    let mut all = vec![("Processor", signs::CHIP, s.cpu), ("Memory", signs::GAUGE, s.memory), ("Disk", signs::DISK, s.disk)];
-    if let Some((left, _)) = fx.battery { all.push(("Battery", signs::BATTERY, left)) }
+    let part = |name, sign, much: f32| (name, sign, much / 100.0, format!("{much:.0}%"), "");
+    let flow = |name, sign, bytes: f32| { let (much, unit) = crate::pulse::speed(bytes); (name, sign, crate::pulse::full(bytes), much, unit) };
+    let mut all = Vec::new();
+    if w.cpu { all.push(part("Processor", signs::CHIP, s.cpu)) }
+    if w.gpu { all.push(part("Graphics", signs::DESKTOP, s.gpu)) }
+    if w.memory { all.push(part("Memory", signs::GAUGE, s.memory)) }
+    if w.disk { all.push(part("Disk", signs::DISK, s.disk)) }
+    if let Some((left, _)) = fx.battery.filter(|_| w.battery) { all.push(part("Battery", signs::BATTERY, left as f32)) }
+    if w.down { all.push(flow("Download", signs::LOWER, s.down)) }
+    if w.up { all.push(flow("Upload", signs::HIGHER, s.up)) }
     ui.button(rect(0.0, 0.0, w.w, w.h), round, act(|_| crate::index::open("taskmgr.exe")), |_| {});
-    // As many rings as have room, in one or two rows.
-    let two = w.h > w.w * 0.7 && all.len() > 2 && w.w >= 160.0;
-    let fits = ((w.w - 16.0) / 74.0).max(1.0) as usize;
-    let cols = if two { 2 } else { all.len().min(fits) };
-    let shown = if two { all.len() } else { cols };
-    let rows = shown.div_ceil(cols);
-    let (cw, ch) = ((w.w - 24.0) / cols as f32, (w.h - 24.0) / rows as f32);
-    let named = ch > 112.0;
-    let r = ((cw - 14.0).min(ch - if named { 30.0 } else { 8.0 }) / 2.0).min(58.0);
+    if all.is_empty() { ui.p.text("Nothing chosen", 12.0, w.h / 2.0 - LABEL.high() / 2.0, w.w - 24.0, LABEL, SOFT, Side::Middle, 1); return }
+    // What has no room at all stays away.
+    let shown = (1..=all.len()).rev().find(|n| rings(w.w, w.h, *n).1 >= SMALLEST).unwrap_or(1);
+    let (cols, r, cw, ch, named) = rings(w.w, w.h, shown);
     let light = bright(ui.accent);
-    for (i, (name, sign, part)) in all.iter().take(shown).enumerate() {
-        let (cx, top) = (12.0 + cw * (i % cols) as f32 + cw / 2.0, 12.0 + ch * (i / cols) as f32);
+    for (i, (name, sign, part, says, unit)) in all.iter().take(shown).enumerate() {
+        // A last row that is not full stands in the middle.
+        let row = i / cols;
+        let there = cols.min(shown - row * cols);
+        let (cx, top) = (w.w / 2.0 + cw * ((i % cols) as f32 - (there as f32 - 1.0) / 2.0), 12.0 + ch * row as f32);
         let cy = top + (ch - if named { 26.0 } else { 0.0 }) / 2.0;
-        arc(ui.p, cx, cy, r, (r * 0.17).clamp(4.0, 9.0), *part as f32 / 100.0, light);
-        let style = Style((r * 0.5).clamp(13.0, 26.0), 700.0, -0.02, 1.1);
-        let sized = r > 34.0;
-        if sized { ui.p.icon(sign, cx - r * 0.17, cy - r * 0.56, r * 0.34, SOFT) }
-        ui.p.text(&format!("{part}%"), cx - r, cy - style.high() / 2.0 + if sized { r * 0.2 } else { 0.0 }, 2.0 * r, style, white(1.0), Side::Middle, 1);
+        arc(ui.p, cx, cy, r, (r * 0.17).clamp(4.0, 9.0), *part, light);
+        if unit.is_empty() {
+            // A full hundred is wider than the rest and has to stay off the ring.
+            let style = Style(if says.len() > 3 && r < 32.0 { (r * 0.44).max(9.0) } else { (r * 0.5).clamp(13.0, 26.0) }, 700.0, -0.02, 1.1);
+            let sized = r > 34.0 || !named && r > 23.0;
+            if sized { ui.p.icon(sign, cx - r * 0.17, cy - r * 0.6, r * 0.34, SOFT) }
+            ui.p.text(says, cx - r, cy - style.high() / 2.0 + if sized { r * 0.13 } else { 0.0 }, 2.0 * r, style, white(1.0), Side::Middle, 1);
+        } else {
+            // A speed says nothing without its unit, and which way it goes, however small the ring is.
+            let (style, small, arrow) = (Style((r * 0.46).clamp(11.0, 24.0), 700.0, -0.02, 1.05), Style((r * 0.26).clamp(8.0, 13.0), 600.0, 0.0, 1.1), (r * 0.34).max(8.0));
+            let top = cy - (arrow + style.high() + small.high()) / 2.0;
+            ui.p.icon(sign, cx - arrow / 2.0, top, arrow, SOFT);
+            ui.p.text(says, cx - r, top + arrow, 2.0 * r, style, white(1.0), Side::Middle, 1);
+            ui.p.text(unit, cx - r, top + arrow + style.high() - 0.5, 2.0 * r, small, SOFT, Side::Middle, 1);
+        }
         if named { ui.p.text(name, cx - cw / 2.0, cy + r + 6.0, cw, SMALL, SOFT, Side::Middle, 1); }
     }
 }
@@ -402,7 +499,7 @@ pub fn search(ui: &mut Ui, w: &Widget, round: f32) {
 
 #[cfg(test)]
 mod tests {
-    use super::said;
+    use super::{rings, said, SMALLEST};
 
     #[test]
     fn says_the_time() {
@@ -411,5 +508,16 @@ mod tests {
         assert_eq!(said(11, 58), "Noon");
         assert_eq!(said(21, 40), "Twenty to ten");
         assert_eq!(said(8, 1), "Eight o'clock");
+    }
+
+    #[test]
+    fn rings_fill_their_rows() {
+        let cols = |w, h, many| rings(w, h, many).0;
+        // Four on a widget of three by three places, as somebody had it, then on square, wide, flat and tall ones.
+        assert_eq!((cols(360.0, 264.0, 4), cols(264.0, 264.0, 4), cols(168.0, 168.0, 4)), (2, 2, 2));
+        assert_eq!((cols(360.0, 168.0, 4), cols(360.0, 72.0, 4), cols(168.0, 360.0, 4)), (4, 4, 1));
+        assert_eq!((cols(360.0, 264.0, 6), cols(360.0, 168.0, 7), cols(360.0, 264.0, 3)), (3, 4, 3));
+        // Nothing is left out for the sake of a full row.
+        assert!((1..=7).all(|n| rings(360.0, 168.0, n).1 >= SMALLEST));
     }
 }

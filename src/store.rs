@@ -2,7 +2,7 @@
 
 use crate::{day, signs};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::{fs, path::{Path, PathBuf}, sync::Mutex, time::{Duration, Instant}};
 use crate::geo::{rect, Rect};
 use windows::Win32::Globalization::{GetLocaleInfoEx, LOCALE_ITIME};
@@ -33,6 +33,11 @@ impl Kind {
     }
 
     /// Whether everything on it can be made larger at once. The others fill their room by themselves, or have a size for their words.
+    /// What shows the same in the bar.
+    pub fn part(self) -> Option<Part> {
+        Some(match self { Kind::Clock => Part::Clock, Kind::Weather => Part::Weather, Kind::Music | Kind::Waves => Part::Music, Kind::System => Part::Chip, Kind::Focus | Kind::Todo => Part::Task, Kind::Search => Part::Search, _ => return None })
+    }
+
     pub fn grows(self) -> bool { matches!(self, Kind::Timer | Kind::Water | Kind::Weather | Kind::Routine | Kind::Done | Kind::Music) }
 
     /// Columns and rows it takes when it is new, and the fewest it can have.
@@ -107,6 +112,18 @@ pub struct Widget {
     /// The steps of a routine, and those that were ticked on [day].
     pub steps: Vec<String>,
     pub ticked: Vec<String>,
+    /// The words of the song, where they have room.
+    pub lyrics: bool,
+    /// What the computer says about itself.
+    pub cpu: bool,
+    pub gpu: bool,
+    pub memory: bool,
+    pub disk: bool,
+    pub battery: bool,
+    pub down: bool,
+    pub up: bool,
+    /// Whether its rings flow to a new number, instead of being there at once.
+    pub flows: bool,
 
     // Its own look.
     /// 0 like everywhere, 1 clear, 2 frosted, 3 none at all.
@@ -128,6 +145,7 @@ impl Default for Widget {
             clock: true, date: true, task: true, also: false, middle: false, face: 0, whole: None, words: 100,
             one: true, count: true, minutes: 25, goal: 8, place: None, fahrenheit: false, hours: true, days: true, seconds: false,
             text: String::new(), day: String::new(), picture: String::new(), apps: Vec::new(), names: false, steps: Vec::new(), ticked: Vec::new(),
+            lyrics: true, cpu: true, gpu: false, memory: true, disk: true, battery: true, down: false, up: false, flows: true,
             glass: 0, tint: None, strong: 45, dark: 0, round: None, ink: 0,
         }
     }
@@ -335,7 +353,7 @@ pub struct Bar {
 impl Default for Bar {
     fn default() -> Self {
         Bar {
-            on: false, hides: false, previews: true, percent: true, date: true, seconds: false, dots: true, grows: true, parts: Default::default(), edge: Edge::Bottom, high: 56.0, lift: 8.0, icon: 25.0, long: 0.84, slot: 50.0, cell: 0, every: true, switch: true, wave: 1,
+            on: true, hides: false, previews: true, percent: true, date: true, seconds: false, dots: true, grows: true, parts: Default::default(), edge: Edge::Bottom, high: 56.0, lift: 8.0, icon: 25.0, long: 0.84, slot: 50.0, cell: 0, every: true, switch: true, wave: 1,
             task: true, hidden: true, bell: true, net: true, sound: true, battery: true,
         }
     }
@@ -407,6 +425,8 @@ pub struct Isle {
     pub shelf: bool,
     /// Headphones or speakers that were connected.
     pub ears: bool,
+    /// The page it opens on: 0 what is going on, then those of [crate::isle::FIRST].
+    pub first: u8,
     pub files: Vec<String>,
 }
 
@@ -422,7 +442,7 @@ pub struct Pin {
 }
 
 impl Default for Isle {
-    fn default() -> Self { Isle { on: true, idle: 0, parts: vec![Part::Clock, Part::Weather, Part::Battery], date: false, click: false, shy: false, skin: 0, shape: 0, music: true, timer: true, levels: true, power: true, size: 1.0, lift: 7.0, shelf: true, ears: true, files: Vec::new() } }
+    fn default() -> Self { Isle { on: true, idle: 0, parts: vec![Part::Clock, Part::Weather, Part::Battery], date: false, click: false, shy: false, skin: 0, shape: 0, music: true, timer: true, levels: true, power: true, size: 1.0, lift: 7.0, shelf: true, ears: true, first: 0, files: Vec::new() } }
 }
 
 impl Isle {
@@ -430,6 +450,7 @@ impl Isle {
         let mut seen = Vec::new();
         self.parts.retain(|p| { let new = crate::isle::PARTS.contains(p) && !seen.contains(p); seen.push(*p); new });
         self.files.truncate(40);
+        if self.first as usize > crate::isle::FIRST.len() { self.first = 0 }
         self.size = if self.size.is_finite() { self.size.clamp(0.8, 1.4) } else { 1.0 };
         self.lift = if self.lift.is_finite() { self.lift.clamp(0.0, 24.0) } else { 7.0 };
         self
@@ -526,8 +547,12 @@ pub struct State {
     pub film: String,
     /// The film stands still while the computer runs on its battery.
     pub film_saves: bool,
+    /// It stands still behind a maximized window.
+    pub film_rests: bool,
     /// The pointer stirs the wallpapers of Afterglow.
     pub film_stirs: bool,
+    /// A right click on the empty desktop opens the menu of Yugen.
+    pub right: bool,
     /// Everything live stands still.
     pub game: bool,
     /// It does so by itself while a game runs.
@@ -542,7 +567,7 @@ impl Default for State {
     fn default() -> Self {
         State {
             widgets: Vec::new(), tasks: Vec::new(), water: 0, water_day: String::new(), timer_end: 0, timer_left: 0, timer_whole: 0,
-            look: Look::default(), liquid: None, snap: true, done: Vec::new(), done_day: String::new(), menu: Menu::default(), place: None, setup: String::new(), keys: (1, 0x20), engine: 0, used: Vec::new(), welcomed: false, bar: Bar::default(), isle: Isle::default(), clips: Vec::new(), lyrics: Words::default(), film: String::new(), film_saves: true, film_stirs: true, game: false, game_auto: true, pins: None, tiles: None,
+            look: Look::default(), liquid: None, snap: true, done: Vec::new(), done_day: String::new(), menu: Menu::default(), place: None, setup: String::new(), keys: (1, 0x20), engine: 0, used: Vec::new(), welcomed: false, bar: Bar::default(), isle: Isle::default(), clips: Vec::new(), lyrics: Words::default(), film: String::new(), film_saves: true, film_rests: true, film_stirs: true, right: true, game: false, game_auto: true, pins: None, tiles: None,
         }
     }
 }
@@ -567,7 +592,7 @@ fn bring_along(from: &Path, to: &Path) {
         Ok(())
     }
     let _ = all(from, to);
-    let _ = fs::copy(from.join("state.json"), to.join("state.json"));
+    if let Ok(bytes) = fs::read(from.join("state.json")) { let _ = put(&to.join("state.json"), &bytes); }
 }
 
 /// Writes a file so that it is either the old one or the whole new one, even when the power goes off. Without the wait for the
@@ -582,7 +607,30 @@ pub fn put(file: &Path, what: &[u8]) -> std::io::Result<()> {
 
 /// How the settings were found.
 #[derive(Clone, Copy, PartialEq, Debug)]
-pub enum Found { Fine, New, /** Only the second copy could be read. */ Copy, /** Damaged, and there was no copy. */ Lost }
+pub enum Found { Fine, New, /** Only the second copy could be read, or one from another day. */ Copy, /** Some of it made no sense and was left out. */ Mended, /** Damaged, and there was no copy. */ Lost }
+
+/// The settings are there but could neither be read nor copied. They have to be put aside before anything is written.
+static ASIDE: AtomicBool = AtomicBool::new(false);
+
+/// Reads as much of the settings as makes sense. What doesn't is left out, down to a single widget, instead of all the rest going
+/// with it. Says whether something was missing. Nothing at all when it isn't even JSON.
+fn read(bytes: &[u8]) -> Option<(State, bool)> {
+    use serde_json::{Map, Value};
+    if let Ok(st) = serde_json::from_slice(bytes) { return Some((st, false)) }
+    let Value::Object(all) = serde_json::from_slice(bytes).ok()? else { return None };
+    let fits = |key: &str, v: &Value| serde_json::from_value::<State>(Value::Object(Map::from_iter([(key.to_string(), v.clone())]))).is_ok();
+    let mut good = Map::new();
+    for (key, v) in all {
+        if fits(&key, &v) { good.insert(key, v); continue }
+        let some = match v {
+            Value::Array(list) => Value::Array(list.into_iter().filter(|one| fits(&key, &Value::Array(vec![one.clone()]))).collect()),
+            Value::Object(parts) => Value::Object(parts.into_iter().filter(|(k, one)| fits(&key, &Value::Object(Map::from_iter([(k.clone(), one.clone())])))).collect()),
+            _ => continue,
+        };
+        if fits(&key, &some) { good.insert(key, some); }
+    }
+    Some((serde_json::from_value(Value::Object(good)).ok()?, true))
+}
 
 static TURN: AtomicU64 = AtomicU64::new(0);
 /// The last turn that was written, and when the second copy was.
@@ -602,18 +650,27 @@ impl State {
 
     pub fn load() -> (State, Found) {
         let (st, found) = Self::load_from(&Self::folder());
+        // One more copy from another day, in case something goes wrong that the other two take part in.
+        if found == Found::Fine { std::thread::spawn(|| Self::daily(&Self::folder())); }
         (st.checked(), found)
+    }
+
+    fn daily(folder: &Path) {
+        let day = folder.join("state-day.json");
+        if fs::metadata(&day).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t.as_secs() < 20 * 3600) { return }
+        if let Some(bytes) = fs::read(folder.join("state.json")).ok().filter(|b| read(b).is_some()) { let _ = put(&day, &bytes); }
     }
 
     fn load_from(folder: &Path) -> (State, Found) {
         let (file, damaged) = (folder.join("state.json"), folder.join("state-damaged.json"));
-        let read = |f: &Path| {
+        let look = |f: &Path| {
             // Right after Windows starts, something else may be looking at it.
             let mut bytes = fs::read(f);
             for _ in 0..20 { if bytes.is_ok() || !f.exists() { break } std::thread::sleep(Duration::from_millis(50)); bytes = fs::read(f) }
-            serde_json::from_slice::<State>(&bytes.ok()?).ok()
+            read(&bytes.ok()?)
         };
-        if let Some(st) = read(&file) {
+        if let Some((st, part)) = look(&file) {
+            if part { let _ = fs::copy(&file, damaged); return (st, Found::Mended) }
             // Yugen 1.0 went on with nothing at all after its file was damaged, and kept that.
             let old = folder.join("state-unreadable.json");
             if !st.widgets.is_empty() || st.bar.on || !old.exists() { return (st, Found::Fine) }
@@ -622,8 +679,8 @@ impl State {
         }
         // Never write over something that could not be read.
         let there = file.exists();
-        if there { let _ = fs::copy(&file, damaged); }
-        match read(&folder.join("state-copy.json")) { Some(st) => (st, Found::Copy), None => (State::default(), if there { Found::Lost } else { Found::New }) }
+        if there && fs::copy(&file, damaged).is_err() { ASIDE.store(true, Relaxed) }
+        match ["state-copy.json", "state-day.json"].iter().find_map(|f| look(&folder.join(f))) { Some((st, _)) => (st, Found::Copy), None => (State::default(), if there { Found::Lost } else { Found::New }) }
     }
 
     pub fn checked(mut self) -> State {
@@ -641,13 +698,19 @@ impl State {
     pub fn save(&self) { self.write(TURN.fetch_add(1, Relaxed) + 1) }
 
     fn write(&self, turn: u64) {
-        let mut last = LAST.lock().unwrap();
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         // A newer one was faster, or is on its way. The disk takes a moment for each.
         if turn < last.0 || turn < TURN.load(Relaxed) { return }
         last.0 = turn;
         let folder = Self::folder();
         let Ok(text) = serde_json::to_string_pretty(self) else { return };
-        if put(&folder.join("state.json"), text.as_bytes()).is_err() { return }
+        let file = folder.join("state.json");
+        if ASIDE.load(Relaxed) {
+            if file.exists() && fs::rename(&file, folder.join(format!("state-aside-{}.json", crate::day::now()))).is_err() { return }
+            ASIDE.store(false, Relaxed);
+        }
+        // Something else may be looking at the file just now, a virus scanner for example.
+        if (0..5).all(|n| { if n > 0 { std::thread::sleep(Duration::from_millis(80)) } put(&file, text.as_bytes()).is_err() }) { return }
         // The second copy comes after the first is safe, so one of them always is.
         if last.1.is_none_or(|t| t.elapsed().as_secs() >= 600) && put(&folder.join("state-copy.json"), text.as_bytes()).is_ok() { last.1 = Some(Instant::now()) }
     }
@@ -822,6 +885,39 @@ mod tests {
     }
 
     #[test]
+    fn one_bad_part_does_not_take_the_rest_along() {
+        let folder = std::env::temp_dir().join(format!("yugen-mended-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        let text = r#"{"widgets":[{"id":1,"kind":"Water"},{"id":2,"kind":"FromLater"},{"id":3,"kind":"Note","text":"keep me"}],"look":{"round":"??","blur":0.5},"snap":false,"welcomed":7}"#;
+        put(&folder.join("state.json"), text.as_bytes()).unwrap();
+        let (st, found) = State::load_from(&folder);
+        assert_eq!((found, st.widgets.iter().map(|w| w.id).collect::<Vec<_>>(), st.widgets[1].text.as_str(), st.snap, st.look.round), (Found::Mended, vec![1, 3], "keep me", false, Look::default().round));
+        assert_eq!(fs::read_to_string(folder.join("state-damaged.json")).unwrap(), text);
+        // Cut short anywhere, the settings are never taken for whole ones.
+        let whole = serde_json::to_string_pretty(&State::default()).unwrap();
+        assert!((0..whole.len()).all(|n| read(&whole.as_bytes()[..n]).is_none()) && !read(whole.as_bytes()).unwrap().1);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_copy_of_another_day_is_the_last_way_back() {
+        let folder = std::env::temp_dir().join(format!("yugen-daily-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        put(&folder.join("state.json"), br#"{"widgets":[{"id":3,"kind":"Water"}]}"#).unwrap();
+        State::daily(&folder);
+        for f in ["state.json", "state-copy.json"] { put(&folder.join(f), &[0; 900]).unwrap() }
+        let (st, found) = State::load_from(&folder);
+        assert_eq!((st.widgets.len(), found), (1, Found::Copy));
+        // Damaged settings never become that copy, and it stays for a day.
+        State::daily(&folder);
+        assert!(read(&fs::read(folder.join("state-day.json")).unwrap()).is_some());
+        fs::remove_file(folder.join("state-day.json")).unwrap();
+        State::daily(&folder);
+        assert!(!folder.join("state-day.json").exists());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn damaged_settings_come_back() {
         let folder = std::env::temp_dir().join(format!("yugen-damaged-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);
@@ -841,7 +937,7 @@ mod tests {
             assert_eq!((st.widgets.len(), found), (1, Found::Copy));
         }
         // What 1.0 left behind is mended once. Whoever takes everything away afterwards keeps it that way.
-        put(&file, br#"{"widgets":[],"welcomed":true}"#).unwrap();
+        put(&file, br#"{"widgets":[],"bar":{"on":false},"welcomed":true}"#).unwrap();
         put(&folder.join("state-unreadable.json"), &[0; 5000]).unwrap();
         assert_eq!(State::load_from(&folder).1, Found::Lost);
         assert_eq!(State::load_from(&folder).1, Found::Fine);

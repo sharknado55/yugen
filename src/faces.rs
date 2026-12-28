@@ -3,7 +3,7 @@
 use crate::day;
 use crate::media::Song;
 use crate::more;
-use crate::pulse::Pulse;
+use crate::pulse::Shown;
 use std::collections::HashMap;
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use crate::geo::{rect, Rect, Step};
@@ -35,7 +35,9 @@ pub struct Fx<'a> {
     pub photo: Option<&'a ID2D1Bitmap1>,
     pub song: Option<&'a Song>,
     pub cover: Option<&'a ID2D1Bitmap1>,
-    pub pulse: Pulse,
+    /// The words of that song, where they stand, and whether they are wanted.
+    pub words: Option<(&'a crate::lyrics::Lyrics, &'a crate::lyrics::Stand)>,
+    pub pulse: Shown,
     pub battery: Option<(u8, bool)>,
     pub icons: &'a HashMap<String, Option<ID2D1Bitmap1>>,
     /// Its glass is drawn elsewhere.
@@ -241,8 +243,12 @@ fn timer(ui: &mut Ui, w: &Widget, st: &State, fx: &Fx) {
         let icon = if left == 0 { Some((signs::TIMER, white(1.0))) } else if left < 0 { Some((signs::CHECK, bright(accent))) } else { None };
         if let Some((sign, c)) = icon { p.icon(sign, cx - r * 0.3, cy - r * 0.3, r * 0.6, c) }
     });
-    let says = if left > 0 { day::left(left) } else if left < 0 { "Time's up".into() } else { format!("{minutes} min") };
+    let says = if left > 0 { day::left(left) } else if left < 0 { "Time's up".into() } else { day::span(minutes) };
+    // While it does not run, a click on the time sets it.
+    let id = w.id;
+    let sets = |ui: &mut Ui, area: Rect| if left == 0 { ui.button(area, 12.0, act(move |a| a.open(Page::Widget(id))), |_| {}) };
     if !long {
+        sets(ui, rect(pad / 2.0, w.h - pad - LARGE.high(), w.w - pad, LARGE.high() + 8.0));
         ui.p.text(&says, pad / 2.0, w.h - pad - LARGE.high() + 4.0, w.w - pad, LARGE, white(1.0), Side::Middle, 1);
         return;
     }
@@ -251,7 +257,9 @@ fn timer(ui: &mut Ui, w: &Widget, st: &State, fx: &Fx) {
     let tall = SECTION.high().max(38.0);
     let buttons = 44.0;
     let y = (w.h - tall - 10.0 - buttons) / 2.0;
-    ui.p.text(&says, x, y - 2.0, room, Style(34.0, 700.0, -0.03, 1.1), white(1.0), Side::Left, 1);
+    let style = [34.0, 28.0, 23.0].map(|s| Style(s, 700.0, -0.03, 1.1)).into_iter().find(|s| ui.p.gpu.measure(&says, *s, 900.0, 1).0 <= room).unwrap_or(Style(20.0, 700.0, -0.02, 1.1));
+    sets(ui, rect(x - 8.0, y - 4.0, ui.p.gpu.measure(&says, style, room, 1).0 + 16.0, tall + 6.0));
+    ui.p.text(&says, x, y - 2.0 + (37.4 - style.high()) / 2.0, room, style, white(1.0), Side::Left, 1);
     let y = y + tall + 10.0;
     let name = if left > 0 { if st.paused() { "Go on" } else { "Pause" } } else if left < 0 { "Done" } else { "Start" };
     let stop = left > 0 && room > 160.0;

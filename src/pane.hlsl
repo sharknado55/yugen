@@ -153,3 +153,6 @@ float4 pane(float4 place : SV_Position) : SV_Target {
     cover *= fade;
     return float4(min(o, 1) * cover, cover);
 }
+
+// The words of a layer, as they were drawn before.
+float4 words(float4 place : SV_Position) : SV_Target { return image.Load(int3(place.xy + shift, 0)); }

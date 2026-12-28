@@ -63,6 +63,24 @@ fn shown(window: HWND) -> bool {
     }
 }
 
+/// Whether a window lies elsewhere or is seen in another way than when it told of this last. Many say that they moved and did not.
+pub fn moved(window: HWND) -> bool {
+    thread_local!(static LAST: std::cell::RefCell<Vec<(isize, [i32; 4], [bool; 4])>> = const { std::cell::RefCell::new(Vec::new()) });
+    let mut r = RECT::default();
+    let seen = unsafe {
+        let _ = GetWindowRect(window, &mut r);
+        [shown(window), IsIconic(window).as_bool(), IsZoomed(window).as_bool(), GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0]
+    };
+    let place = [r.left, r.top, r.right, r.bottom];
+    LAST.with_borrow_mut(|all| {
+        let before = all.iter().position(|a| a.0 == window.0 as isize).map(|i| all.remove(i));
+        // The ones that moved last stay in front, so the list never has to be cleaned.
+        all.insert(0, (window.0 as isize, place, seen));
+        all.truncate(40);
+        match before { Some(b) => b.1 != place && (seen[0] || b.2[0]) || b.2 != seen, None => seen[0] }
+    })
+}
+
 /// Whose window it is, for the order of the windows.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kin { Own, Desktop, Other }
@@ -121,9 +139,10 @@ pub fn guest(screens: &[RECT]) -> bool {
 fn belongs(window: HWND) -> bool {
     unsafe {
         let style = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
-        if !shown(window) || GetWindowTextLengthW(window) == 0 { return false }
-        if style.contains(WS_EX_APPWINDOW) { return true }
-        !style.contains(WS_EX_TOOLWINDOW) && !style.contains(WS_EX_NOACTIVATE) && GetWindow(window, GW_OWNER).map_or(true, |o| o.is_invalid())
+        if !IsWindowVisible(window).as_bool() { return false }
+        if !style.contains(WS_EX_APPWINDOW) && (style.contains(WS_EX_TOOLWINDOW) || style.contains(WS_EX_NOACTIVATE) || GetWindow(window, GW_OWNER).is_ok_and(|o| !o.is_invalid())) { return false }
+        // Asking the program for the length of its title would mean waiting for its answer. Windows knows whether there is one.
+        InternalGetWindowText(window, &mut [0; 2]) > 0 && shown(window)
     }
 }
 
@@ -247,7 +266,8 @@ pub fn owner(badge: &Badge, title: &str, apps: &[App]) -> App {
 fn ground(screen: RECT, pill: RECT, edge: Edge, games: &mut crate::games::Games) -> Ground {
     let mut all: Vec<isize> = Vec::new();
     unsafe { let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize)); }
-    let mut g = Ground { game: games.any(all.iter().map(|w| HWND(*w as *mut _)).filter(|w| belongs(*w))), ..Default::default() };
+    let apps: Vec<HWND> = all.iter().map(|w| HWND(*w as *mut _)).filter(|w| belongs(*w)).collect();
+    let mut g = Ground { game: games.any(apps.iter().copied()), ..Default::default() };
     let front = unsafe { GetForegroundWindow() };
     let me = std::process::id();
     let over = |a: &RECT, b: &RECT| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
@@ -256,15 +276,15 @@ fn ground(screen: RECT, pill: RECT, edge: Edge, games: &mut crate::games::Games)
         let mut process = 0;
         let mut r = RECT::default();
         unsafe {
-            if IsIconic(w).as_bool() || !shown(w) || GetWindowRect(w, &mut r).is_err() { continue }
+            if IsIconic(w).as_bool() || !IsWindowVisible(w).as_bool() || GetWindowRect(w, &mut r).is_err() || !over(&r, &screen) { continue }
             GetWindowThreadProcessId(w, Some(&mut process));
         }
-        if process == me || !over(&r, &screen) { continue }
+        if process == me || !shown(w) { continue }
         let desktop = matches!(class(w).as_str(), "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd");
         // Something that covers the whole screen is a film or a game, unless it is Start, Alt + Tab or the overview of all windows.
         let passing = matches!(class(w).as_str(), "Windows.UI.Core.CoreWindow" | "MultitaskingViewFrame" | "ForegroundStaging" | "XamlExplorerHostIslandWindow");
         if !passing && (w == front || !crate::pretended().is_empty()) && !desktop && r.left <= screen.left && r.top <= screen.top && r.right >= screen.right && r.bottom >= screen.bottom { g.fullscreen = true }
-        if desktop || !belongs(w) { continue }
+        if desktop || !apps.contains(&w) { continue }
         let middle = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
         let here = middle.x >= screen.left && middle.x < screen.right && middle.y >= screen.top && middle.y < screen.bottom;
         // Some programs only make themselves as large as that.
@@ -421,7 +441,7 @@ pub fn free_strip(edge: Option<Edge>) -> bool {
     if away {
         if on { if marked { tell_guard(true) } return false }
         // Without that note nobody would know later that it has to be undone.
-        if std::fs::write(mark(), "Yugen lets the taskbar of Windows hide itself while its own bar is at another edge.").is_err() { return false }
+        if crate::store::put(&mark(), b"Yugen lets the taskbar of Windows hide itself while its own bar is at another edge.").is_err() { return false }
         tell_guard(true);
         hides_itself(true);
         return true;
