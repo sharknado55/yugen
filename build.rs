@@ -126,7 +126,7 @@ fn main() {
         let (corner, pixel) = (&b"vs_4_0\0"[..], &b"ps_4_0\0"[..]);
         let mut all = vec![
             (&glass, &b"corners\0"[..], corner, "corners.cso"), (&glass, &b"pane\0"[..], pixel, "pane.cso"), (&glass, &b"words\0"[..], pixel, "words.cso"),
-            (&live, &b"whole\0"[..], corner, "whole.cso"), (&live, &b"lay\0"[..], pixel, "lay.cso"), (&live, &b"small\0"[..], pixel, "small.cso"), (&live, &b"soft\0"[..], pixel, "soft.cso"), (&live, &b"stir\0"[..], pixel, "stir.cso"),
+            (&live, &b"whole\0"[..], corner, "whole.cso"), (&live, &b"lay\0"[..], pixel, "lay.cso"), (&live, &b"lay_row\0"[..], pixel, "lay_row.cso"), (&live, &b"small\0"[..], pixel, "small.cso"), (&live, &b"soft\0"[..], pixel, "soft.cso"), (&live, &b"stir\0"[..], pixel, "stir.cso"),
         ];
         all.extend(scenes.iter().map(|(code, file)| (code, &b"main\0"[..], pixel, file.as_str())));
         for (code, entry, target, file) in all {

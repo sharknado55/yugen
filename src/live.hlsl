@@ -10,11 +10,14 @@ cbuffer Numbers : register(b0) {
     float2 parts;   // how much red and blue count for the light of a film that comes as light and colours apart, or 0
     float2 span;    // where its light begins, and how far it has to be stretched
     float2 rich;    // how far its colours have to be stretched, and nothing
-    float2 spare;
+    float2 last;    // where the picture ends in the row of the decoder, which has a little padding below
 };
 
 Texture2D image : register(t0);
 Texture2D colours : register(t1);
+// The same two when they are one of the pictures in the row that the decoder keeps.
+Texture2DArray image_row : register(t0);
+Texture2DArray colours_row : register(t1);
 SamplerState even : register(s0);
 
 struct Corner { float4 place : SV_Position; float2 uv : TEXCOORD; };
@@ -27,14 +30,23 @@ Corner whole(uint id : SV_VertexID) {
     return c;
 }
 
+float4 together(float light, float2 colour) {
+    float y = (light - span.x) * span.y;
+    float2 uv = (colour - 128.0 / 255.0) * rich.x;
+    float r = y + 2 * (1 - parts.x) * uv.y, b = y + 2 * (1 - parts.y) * uv.x;
+    return float4(saturate(float3(r, (y - parts.x * r - parts.y * b) / (1 - parts.x - parts.y), b)), 1);
+}
+
 float4 lay(Corner c) : SV_Target {
     float2 at = mid + across * (c.uv.x - 0.5) + down * (c.uv.y - 0.5);
     float3 one = image.SampleLevel(even, at, 0).rgb;
     if (parts.x <= 0) return float4(one, 1);
-    float y = (one.r - span.x) * span.y;
-    float2 uv = (colours.SampleLevel(even, at, 0).rg - 128.0 / 255.0) * rich.x;
-    float r = y + 2 * (1 - parts.x) * uv.y, b = y + 2 * (1 - parts.y) * uv.x;
-    return float4(saturate(float3(r, (y - parts.x * r - parts.y * b) / (1 - parts.x - parts.y), b)), 1);
+    return together(one.r, colours.SampleLevel(even, at, 0).rg);
+}
+
+float4 lay_row(Corner c) : SV_Target {
+    float2 at = mid + across * (c.uv.x - 0.5) + down * (c.uv.y - 0.5);
+    return together(image_row.SampleLevel(even, float3(min(at, last - size / 2), 0), 0).r, colours_row.SampleLevel(even, float3(min(at, last - size), 0), 0).rg);
 }
 
 // The mean of the pixels that fall into this one. Its alpha says how far they are from it, which is how busy the picture is there.

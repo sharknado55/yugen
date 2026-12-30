@@ -1,7 +1,7 @@
 //! Keeps glass in step with what lies behind it: a film as the wallpaper, and the programs under the panes.
 
 use crate::eyes::{self, Spot, Watch};
-use crate::geo::Rect;
+use crate::geo::{rect, Rect};
 use crate::live::{self, Film, News, Place, Shows};
 use crate::store::Glass;
 use crate::wall::{self, Raw, Scene, Soft};
@@ -20,7 +20,8 @@ const AROUND: f32 = 40.0;
 pub struct Moving {
     pub window: HWND,
     asked: Option<Film>,
-    rests: bool,
+    /// The film rests, and nobody can see it.
+    rests: (bool, bool),
     pictures: Option<[ID3D11ShaderResourceView; 2]>,
     /// Whether a picture of it was in the glass already.
     begun: bool,
@@ -90,7 +91,9 @@ impl App {
         }
         // Nobody sees it behind a large window, and on the battery it would only cost time.
         let rests = self.moving.asked.is_some() && (self.filled() || self.games() || self.st.film_rests && self.covered() || self.moving.dark || self.st.film_saves && self.status.battery.is_some_and(|b| !b.1));
-        if rests != self.moving.rests { self.moving.rests = rests; live::order(live::Do::Rest(rests)) }
+        // On battery, or behind a game in a window, it stands still where it can be seen.
+        let unseen = rests && (self.moving.dark || self.covered());
+        if (rests, unseen) != self.moving.rests { self.moving.rests = (rests, unseen); live::order(live::Do::Rest { on: rests, unseen }) }
     }
 
     /// Sees whether another program shows a wallpaper now.
@@ -144,6 +147,9 @@ impl App {
     fn film_moves(&mut self, turn: usize, soft: Option<Soft>) {
         let clear = self.st.clear();
         self.moving.left = true;
+        // It may be there before the wallpaper was read, which is not needed any more then. Until now nobody knew how large it is.
+        let all = desk::whole(&self.screens);
+        self.scene.area = rect(all.left as f32, all.top as f32, (all.right - all.left) as f32, (all.bottom - all.top) as f32);
         if let Some(p) = &self.moving.pictures { if clear { self.scene.clear = Some(p[turn].clone()) } }
         if let Some(s) = soft {
             if let Ok(frost) = self.gpu.moving_picture(self.scene.frost.clone(), s.w as u32, s.h as u32, &s.pixels) { self.scene.frost = Some(frost) }
