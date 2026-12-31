@@ -5,7 +5,7 @@
 <p align="center">A calm desktop for Windows, in liquid glass.<br>Widgets, a new taskbar and Start menu, a dynamic island and live wallpapers.</p>
 
 <p align="center">
-<a href="https://github.com/sharknado55/yugen/releases/latest"><img src="pictures/button-download.png" width="280" alt="Download for Windows"></a>
+<a href="https://github.com/sharknado55/yugen/releases/latest/download/Yugen-Setup.exe"><img src="pictures/button-download.png" width="280" alt="Download for Windows"></a>
 </p>
 
 <p align="center">Free, for Windows 10 and 11. No ads, no account, no tracking.</p>
