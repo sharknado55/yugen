@@ -264,6 +264,8 @@ pub struct App {
     pub status: status::Status,
     /// How much darker the screen is than it can get by itself, in percent.
     pub dim: u8,
+    /// When the slider for brightness was moved last.
+    pub slid: Option<Instant>,
     pub mix: mixer::Mix,
     pub wave: wave::Wave,
     pub lyrics: lyrics::Lyrics,
@@ -641,7 +643,8 @@ impl App {
                 if std::mem::replace(&mut self.isle.known[0], true) && self.panel.shown() != Some(panel::Page::Quick) { self.flash(isle::Show::Sound, 1500) }
             },
             Mail::Light(now) => {
-                let same = self.status.light == Some(now) || self.panel.sliding();
+                // Windows tells late about each step of the slider, also when that has gone below 0 already.
+                let same = self.status.light == Some(now) || self.panel.sliding() || self.slid.is_some_and(|s| s.elapsed() < Duration::from_secs(1));
                 if !same {
                     // The keys of a laptop bring the light back too.
                     if self.dim > 0 && self.status.light.is_some_and(|l| now > l) { self.dim = 0; status::ask(status::Ask::Dim(0)) }
@@ -1119,6 +1122,7 @@ fn main() -> Result<()> {
             second: 99,
             status: status::Status::default(),
             dim: 0,
+            slid: None,
             mix: mixer::Mix::default(),
             wave: wave::Wave::default(),
             lyrics: Default::default(),

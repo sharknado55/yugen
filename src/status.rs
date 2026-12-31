@@ -8,7 +8,7 @@ use windows::Win32::Media::Audio::Endpoints::{IAudioEndpointVolume, IAudioEndpoi
 use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, AUDIO_VOLUME_NOTIFICATION_DATA};
 use windows::Win32::NetworkManagement::WiFi::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::UI::Magnification::{MagInitialize, MagSetFullscreenColorEffect, MagUninitialize, MAGCOLOREFFECT};
+use windows::Win32::UI::Magnification::MAGCOLOREFFECT;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -97,7 +97,6 @@ fn work(questions: mpsc::Receiver<Ask>) {
         if WlanOpenHandle(2, None, &mut version, &mut wifi) == 0 { WlanRegisterNotification(wifi, WLAN_NOTIFICATION_SOURCE_ACM, true, Some(changed), None, None, None); }
     }
     let screen = brightness().ok();
-    let mut dimmed = false;
     let mut light = screen.as_ref().and_then(|s| s.0.is_some().then(|| read_light(s)).flatten());
     while let Ok(ask) = questions.recv() {
         // A slider sends more than Windows can follow, so only the newest counts.
@@ -119,7 +118,7 @@ fn work(questions: mpsc::Receiver<Ask>) {
                         if to > 0.0 { let _ = s.volume.SetMute(false, std::ptr::null()); }
                     },
                     Ask::Mute(on) => if let Some(s) = &sound { let _ = s.volume.SetMute(on, std::ptr::null()); },
-                    Ask::Dim(by) => dim(by, &mut dimmed),
+                    Ask::Dim(by) => crate::eyes::dim(by),
                     Ask::Light(to) => if let Some(s) = &screen { set_light(s, to); light = Some(to) },
                 }
             }
@@ -197,18 +196,8 @@ fn set_light(s: &Light, to: u8) {
     if let Some(m) = &s.0 { unsafe { let _ = crate::index::invoke(m, "WmiSetBrightness", DISPATCH_METHOD, vec![VARIANT::from(0), VARIANT::from(to as i32)]); } }
 }
 
-/// Every colour on the screen gets darker, in the way the magnifier of Windows does it. It ends with this program.
-fn dim(by: u8, on: &mut bool) {
-    unsafe {
-        if by == 0 && !*on { return }
-        if !*on { *on = MagInitialize().as_bool() }
-        let how = shade(by);
-        let _ = MagSetFullscreenColorEffect(&how);
-        if by == 0 { let _ = MagUninitialize(); *on = false }
-    }
-}
-
-fn shade(by: u8) -> MAGCOLOREFFECT {
+/// What is left of every colour when it is darker by so many percent.
+pub fn shade(by: u8) -> MAGCOLOREFFECT {
     let left = 1.0 - by.min(DARKEST) as f32 / 100.0;
     let mut all = MAGCOLOREFFECT::default();
     for i in 0..5 { all.transform[i * 6] = if i < 3 { left } else { 1.0 } }

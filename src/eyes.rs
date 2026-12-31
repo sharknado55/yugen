@@ -41,7 +41,7 @@ pub struct Watch {
     pub look: Look,
 }
 
-enum Do { Watch(Watch), Now }
+enum Do { Watch(Watch), Now, Dim(u8) }
 
 /// False once Windows refused. Then glass shows the wallpaper, as it would without this.
 pub static SEES: AtomicBool = AtomicBool::new(true);
@@ -57,6 +57,9 @@ fn tell(what: Do) {
 pub fn watch(what: Watch) { tell(Do::Watch(what)) }
 /// Something moved, so it is worth looking at once.
 pub fn now() { tell(Do::Now) }
+/// Makes the whole screen darker, by so many percent. That happens here because Windows only lets the first thread of a program that
+/// uses its magnifier change the colours of the screen, and refuses all others without a word.
+pub fn dim(by: u8) { tell(Do::Dim(by)) }
 
 thread_local!(static SEEN: RefCell<(usize, usize, Vec<u8>)> = const { RefCell::new((0, 0, Vec::new())) });
 
@@ -105,6 +108,7 @@ impl Eye {
 
 fn run(orders: Receiver<Do>) {
     let mut started = false;
+    let mut dark: Option<u8> = None;
     let mut watch = Watch { spots: Vec::new(), without: Vec::new(), desk: 0, often: SLOW, look: Look::default() };
     let mut eyes: Vec<Eye> = Vec::new();
     let (mut moved, mut looked, mut next) = (Instant::now(), Instant::now() - SLOW, Instant::now());
@@ -117,7 +121,11 @@ fn run(orders: Receiver<Do>) {
         let mut poked = order.is_some();
         for order in order.into_iter().chain(orders.try_iter()) {
             poked = true;
-            let Do::Watch(new) = order else { moved = Instant::now(); continue };
+            let new = match order {
+                Do::Watch(new) => new,
+                Do::Now => { moved = Instant::now(); continue }
+                Do::Dim(by) => { dark = Some(by); continue }
+            };
             let same = new.look == watch.look && new.without == watch.without && new.desk == watch.desk;
             watch = new;
             let mut old = std::mem::take(&mut eyes);
@@ -137,6 +145,7 @@ fn run(orders: Receiver<Do>) {
         }
         // Its windows belong to this thread, and somebody may be waiting for an answer from them.
         unsafe { let mut msg = MSG::default(); while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() { DispatchMessageW(&msg); } }
+        if let Some(by) = dark.take() { started = darken(by, started, eyes.iter().any(|e| e.glass.is_some())) }
         if eyes.is_empty() || !SEES.load(Relaxed) { continue }
         if !started && pretended().is_empty() {
             started = true;
@@ -189,6 +198,20 @@ fn run(orders: Receiver<Do>) {
     }
 }
 
+/// Every colour on the screen gets darker, in the way the magnifier of Windows does it. It ends with this program. Tells whether the
+/// magnifier is still in use after that.
+fn darken(by: u8, started: bool, needed: bool) -> bool {
+    unsafe {
+        if by == 0 && !started { return false }
+        if !started && !MagInitialize().as_bool() { return false }
+        let done = MagSetFullscreenColorEffect(&crate::status::shade(by)).as_bool();
+        crate::trace(|| format!("darker by {by}: {done}"));
+        // Glass that looks through it still needs it.
+        if by == 0 && !needed { let _ = MagUninitialize(); return false }
+        true
+    }
+}
+
 /// Where other windows are that can be seen.
 fn windows(without: &[isize]) -> Vec<RECT> {
     unsafe extern "system" fn each(w: HWND, list: LPARAM) -> BOOL { (*(list.0 as *mut Vec<isize>)).push(w.0 as isize); TRUE }
@@ -238,6 +261,21 @@ fn instead(a: RECT) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Glass and the darker screen share the magnifier. Needs a real screen and `SERENITY_TRACE`, but changes no colour.
+    #[test]
+    #[ignore]
+    fn the_screen_can_get_darker_while_glass_looks() {
+        let spot = |who| Spot { who, area: RECT { left: 0, top: 0, right: 200, bottom: 100 } };
+        // As the program does it: other threads ask, before there is glass, with it, and after it.
+        for spots in [vec![], vec![spot(Who::Desk)], vec![]] {
+            watch(Watch { spots, without: Vec::new(), desk: 0, often: FAST, look: Look::default() });
+            std::thread::sleep(Duration::from_millis(700));
+            BUSY.store(false, Relaxed);
+            std::thread::spawn(|| dim(0)).join().unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
 
     /// How long it takes to look at a whole screen. Needs a real one, shows nothing and keeps nothing.
     #[test]

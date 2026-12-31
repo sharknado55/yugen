@@ -1115,6 +1115,7 @@ impl App {
                 }), tap: Some(act(|a| { a.sound.1 = !a.sound.1; a.bar.stale = true; status::ask(Ask::Mute(a.sound.1)) })), more: Some(act(|a| a.beside(Page::Mixer))) });
                 let text = if self.dim > 0 { format!("-{}", self.dim) } else { self.status.light.unwrap_or(100).to_string() };
                 all.push(Item::Slider { sign: if self.dim > 0 { signs::MOON } else { signs::SUN }, value: status::to_slider(self.status.light, self.dim), text, set: set(|a, at| {
+                    a.slid = Some(Instant::now());
                     let (light, dim) = status::from_slider(a.status.light.is_some(), at);
                     if light != a.status.light { a.status.light = light; if let Some(l) = light { status::ask(Ask::Light(l)) } }
                     if dim != a.dim { a.dim = dim; status::ask(Ask::Dim(dim)) }
