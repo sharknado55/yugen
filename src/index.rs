@@ -50,14 +50,14 @@ pub fn open(target: &str) {
     });
 }
 
-/// The same as Win + D.
-pub fn show_desktop() {
+/// Puts all windows away, or gives back what was put away last.
+pub fn desktop(show: bool) {
     if !crate::pretended().is_empty() { return }
-    shell(|| unsafe {
+    shell(move || unsafe {
         let _ = (|| -> Result<()> {
             let kind = CLSIDFromProgID(windows::core::w!("Shell.Application"))?;
             let shell: IDispatch = CoCreateInstance(&kind, None, CLSCTX_INPROC_SERVER)?;
-            invoke(&shell, "ToggleDesktop", DISPATCH_METHOD, vec![])?;
+            invoke(&shell, if show { "ToggleDesktop" } else { "UndoMinimizeALL" }, DISPATCH_METHOD, vec![])?;
             Ok(())
         })();
     });

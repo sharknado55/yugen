@@ -1012,6 +1012,31 @@ impl App {
     /// Looks a few times, because Windows moves things around for a while.
     pub fn climb_soon(&mut self) { for ms in [0, 60, 200, 500, 1000] { self.after(ms, crate::ui::act(move |a| a.climb(ms >= 500))) } }
 
+    /// Puts all windows away, or brings back those that were. Windows forgets them as soon as another one was opened meanwhile, and
+    /// some of its ways to show the desktop never bring them back.
+    pub fn show_desktop(&mut self) {
+        if !crate::pretended().is_empty() { return }
+        let there = crate::tasks::standing(self.desk.window);
+        // Those that are always on top may stay where they are.
+        if there.iter().all(|w| w.1) {
+            let away = std::mem::take(&mut self.put_away.0);
+            crate::trace(|| format!("{} windows come back", away.len()));
+            index::desktop(false);
+            // Windows is asked first, because it knows best how they were.
+            self.after(350, crate::ui::act(move |a| { crate::tasks::give_back(away.clone()); a.climb_soon() }));
+        } else {
+            self.put_away = (there.into_iter().map(|w| w.0).collect(), Some(Instant::now()));
+            index::desktop(true);
+        }
+        self.climb_soon();
+    }
+
+    /// A window that was opened by hand since then is not brought back again. While they are put away one after the other, each
+    /// one is in front for a moment.
+    pub fn took_out(&mut self, window: isize) {
+        if self.put_away.1.is_some_and(|t| t.elapsed().as_millis() > 1000) && !unsafe { IsIconic(HWND(window as *mut _)) }.as_bool() { self.put_away.0.retain(|w| *w != window) }
+    }
+
     /// "Show desktop" lifts the desktop of Windows above everything, so the widgets have to come along.
     pub fn front(&mut self, window: HWND) {
         let mut name = [0u16; 32];

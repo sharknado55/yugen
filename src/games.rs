@@ -62,6 +62,13 @@ fn program(process: u32) -> String {
 pub struct Games { known: HashMap<u32, (bool, Instant)>, listed: Option<(Vec<String>, Instant)> }
 
 impl Games {
+    /// Whether this one does. It has to be one of those that [any] was asked about last.
+    pub fn is(&self, window: HWND) -> bool {
+        let mut p = 0;
+        unsafe { GetWindowThreadProcessId(window, Some(&mut p)); }
+        self.known.get(&p).is_some_and(|k| k.0)
+    }
+
     /// Whether one of [windows] belongs to a game.
     pub fn any(&mut self, windows: impl Iterator<Item = HWND>) -> bool {
         let mut now: Vec<u32> = windows.map(|w| { let mut p = 0; unsafe { GetWindowThreadProcessId(w, Some(&mut p)); } p }).collect();

@@ -20,8 +20,7 @@ const AROUND: f32 = 40.0;
 pub struct Moving {
     pub window: HWND,
     asked: Option<Film>,
-    /// The film rests, and nobody can see it.
-    rests: (bool, bool),
+    rests: bool,
     pictures: Option<[ID3D11ShaderResourceView; 2]>,
     /// Whether a picture of it was in the glass already.
     begun: bool,
@@ -89,11 +88,9 @@ impl App {
                 }
             }
         }
-        // Nobody sees it behind a large window, and on the battery it would only cost time.
+        // Nobody sees much of it behind a large window, and on the battery it would only cost time.
         let rests = self.moving.asked.is_some() && (self.filled() || self.games() || self.st.film_rests && self.covered() || self.moving.dark || self.st.film_saves && self.status.battery.is_some_and(|b| !b.1));
-        // On battery, or behind a game in a window, it stands still where it can be seen.
-        let unseen = rests && (self.moving.dark || self.covered());
-        if (rests, unseen) != self.moving.rests { self.moving.rests = (rests, unseen); live::order(live::Do::Rest { on: rests, unseen }) }
+        if rests != self.moving.rests { self.moving.rests = rests; live::order(live::Do::Rest(rests)) }
     }
 
     /// Sees whether another program shows a wallpaper now.

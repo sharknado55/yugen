@@ -25,7 +25,9 @@ const FROST: u32 = 3;
 /// After so long without anybody seeing it, a film gives back what it needs to play. That is most of its memory.
 const TIRED: Duration = Duration::from_secs(5);
 /// So long it may look for the place where it stopped, which can lie far behind the last whole picture in the file.
-const SEEK: Duration = Duration::from_millis(600);
+const SEEK: Duration = Duration::from_millis(250);
+/// It may go on from another place then. The picture that it stopped at fades into that one.
+const FADE: f32 = 0.6;
 /// This graphics chip can't show the pictures of its decoder directly. Then each one is copied.
 static COPIES: AtomicBool = AtomicBool::new(false);
 
@@ -53,7 +55,7 @@ pub struct Film {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Shows { Nothing, Frost, All }
 
-pub enum Do { Show(Film), Rest { on: bool, unseen: bool }, Stop }
+pub enum Do { Show(Film), Rest(bool), Stop }
 
 /// What comes back from the thread.
 pub enum News {
@@ -85,8 +87,8 @@ fn run(orders: Receiver<Do>) {
     let mut show: Option<Show> = None;
     // What to try again, when, and how often that went wrong already.
     let mut again: Option<(Film, Instant, u32)> = None;
-    // Since when nobody sees it.
-    let (mut resting, mut unseen): (Option<Instant>, bool) = (None, false);
+    // Since when it stands still.
+    let mut resting: Option<Instant> = None;
     // Each time Windows puts its player away it forgets a few handles, so that only happens once there is no film any more.
     let mut player: Option<Player> = None;
     loop {
@@ -109,15 +111,14 @@ fn run(orders: Receiver<Do>) {
                 }
                 (film, 0)
             }
-            Some(Do::Rest { on, unseen: now }) => {
-                unseen = now;
+            Some(Do::Rest(on)) => {
                 if resting.is_some() && !on { if let Some(s) = &mut show { s.start = None } }
                 resting = on.then(Instant::now);
                 continue;
             }
             Some(Do::Stop) => { (show, again) = (None, None); player = None; continue }
             None => match show.as_mut() {
-                Some(s) if resting.is_some() => { s.sleep(unseen); continue }
+                Some(s) if resting.is_some() => { s.sleep(); continue }
                 Some(s) => {
                     let Err(e) = s.next() else { continue };
                     let film = s.film.clone();
@@ -237,6 +238,9 @@ struct Show {
     /// When that one comes in the film, and up to where pictures are passed over after a sleep.
     at: i64,
     skip: Option<(i64, Instant)>,
+    /// The picture that it stopped at, and since when that one fades.
+    old: Option<(ID3D11ShaderResourceView, Option<Instant>)>,
+    mixes: ID3D11BlendState,
     /// What is drawn on before it is shown, and how it is read from there.
     back: Option<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView)>,
     _exact: Exact,
@@ -273,6 +277,9 @@ impl Show {
             device.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/small.cso")), None, Some(&mut small))?;
             device.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/soft.cso")), None, Some(&mut soft))?;
             device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: size_of::<Numbers>() as u32, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut numbers))?;
+            let mut mixes = None;
+            let how = D3D11_RENDER_TARGET_BLEND_DESC { BlendEnable: true.into(), SrcBlend: D3D11_BLEND_BLEND_FACTOR, DestBlend: D3D11_BLEND_INV_BLEND_FACTOR, BlendOp: D3D11_BLEND_OP_ADD, SrcBlendAlpha: D3D11_BLEND_ONE, DestBlendAlpha: D3D11_BLEND_ZERO, BlendOpAlpha: D3D11_BLEND_OP_ADD, RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8 };
+            device.CreateBlendState(&D3D11_BLEND_DESC { RenderTarget: [how; 8], ..Default::default() }, Some(&mut mixes))?;
             let mut even = None;
             device.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR, AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP, AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, ComparisonFunc: D3D11_COMPARISON_NEVER, ..Default::default() }, Some(&mut even))?;
             context.PSSetSamplers(0, Some(&[even]));
@@ -304,7 +311,7 @@ impl Show {
                 between, glass, handles,
                 whole: whole.unwrap(), lay: lay.unwrap(), lay_row: lay_row.unwrap(), small: small.unwrap(), soft: soft.unwrap(), numbers: numbers.unwrap(), read: read.unwrap(),
                 _shown: (board, target, visual), chain, shape, turn: 0, tiny, waiting: false, count: 0,
-                told: Instant::now() - EACH, start: None, due: Instant::now(), ahead: None, at: 0, skip: None, row: None, back: None, film, context, device, _exact: Exact::new(),
+                told: Instant::now() - EACH, start: None, due: Instant::now(), ahead: None, at: 0, skip: None, old: None, mixes: mixes.unwrap(), row: None, back: None, film, context, device, _exact: Exact::new(),
             })
         }
     }
@@ -313,29 +320,11 @@ impl Show {
 
     fn awake(&self) -> bool { matches!(self.from, From::Film(..)) }
 
-    /// Goes back to the last picture that is stored whole. From there it can go on at once, and from any other place all those in
-    /// between have to be decoded first.
-    fn back_to_whole(&mut self) -> Result<()> {
-        self.ahead = None;
-        let From::Film(reader, ..) = &self.from else { return Ok(()) };
-        unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(self.at))? }
-        loop {
-            let (mut flags, mut at, mut sample) = (0u32, 0i64, None);
-            unsafe { reader.ReadSample(VIDEO, 0, None, Some(&mut flags), Some(&mut at), Some(&mut sample))? }
-            if flags & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) as u32 != 0 { return Err(E_FAIL.into()) }
-            let Some(sample) = sample else { continue };
-            self.at = at;
-            return self.show(sample);
-        }
-    }
-
     /// Closes the film and remembers where it was. The window and the glass keep the last picture.
-    fn sleep(&mut self, unseen: bool) {
+    fn sleep(&mut self) {
         if !self.awake() { return }
-        // Nobody sees it jump now, but they would when it wakes up.
-        if unseen { let _ = self.back_to_whole(); }
         crate::trace(|| "the film sleeps".into());
-        (self.ahead, self.now, self.row) = (None, None, None);
+        (self.ahead, self.now, self.row, self.old) = (None, None, None, None);
         // What the graphics chip was still busy with goes first, then the decoder.
         unsafe { self.context.Flush() }
         self.from = From::Asleep;
@@ -351,7 +340,21 @@ impl Show {
         // The last pictures can lie behind the end that the file speaks of, and some films can't be wound at all. Those begin anew.
         let there = if let From::Film(reader, ..) = &from { unsafe { reader.SetCurrentPosition(&GUID::zeroed(), &PROPVARIANT::from(self.at)).is_ok() } } else { false };
         (self.from, self.shape, self.start, self.skip) = (from, shape, None, there.then(|| (self.at, Instant::now())));
+        self.old = self.still().ok();
         Ok(())
+    }
+
+    /// A copy of the picture that is in the window.
+    fn still(&self) -> Result<(ID3D11ShaderResourceView, Option<Instant>)> {
+        unsafe {
+            // The first one is drawn on next, so the other one is what can be seen.
+            let shown: ID3D11Texture2D = self.chain.GetBuffer(1)?;
+            let mut about = D3D11_TEXTURE2D_DESC::default();
+            shown.GetDesc(&mut about);
+            let copy = pane(&self.device, about.Width, about.Height, false)?;
+            self.context.CopyResource(&copy.texture, &shown);
+            Ok((copy.view, None))
+        }
     }
 
     /// Glass is made differently now.
@@ -489,6 +492,7 @@ impl Show {
     fn present(&mut self) -> Result<()> {
         unsafe {
             self.behind()?;
+            if let Some((_, since)) = &mut self.old { if since.get_or_insert_with(Instant::now).elapsed().as_secs_f32() >= FADE { self.old = None } }
             let c = &self.context;
             let glass = self.told.elapsed() >= EACH && !BUSY.load(Relaxed) && (self.film.glass != Shows::Nothing || self.count < 3);
             let turn = self.turn ^ 1;
@@ -615,6 +619,12 @@ impl Show {
             let (pw, ph) = (w / by, h / by);
             let n = Numbers { mid: [seen.0 as f32 / 2.0 / tw, seen.1 as f32 / 2.0 / th], across: [pw * c / tw, -pw * s / th], down: [ph * s / tw, ph * c / th], parts, span, rich: [rich, 0.0], size: dot, last, ..Default::default() };
             self.pass_at(how, &now.views, to, [(r.left - all.left) as f32 / k, (r.top - all.top) as f32 / k, w / k, h / k], n);
+        }
+        if let Some((old, Some(since))) = &self.old {
+            let t = (since.elapsed().as_secs_f32() / FADE).min(1.0);
+            self.context.OMSetBlendState(&self.mixes, Some(&[1.0 - t * t * (3.0 - 2.0 * t); 4]), u32::MAX);
+            self.pass_at(&self.lay, &[Some(old.clone()), None], to, [0.0, 0.0, (all.right - all.left) as f32 / k, (all.bottom - all.top) as f32 / k], Numbers::default());
+            self.context.OMSetBlendState(None, None, u32::MAX);
         }
     }
 

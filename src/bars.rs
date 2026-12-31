@@ -98,7 +98,8 @@ impl App {
 
     pub fn stand(&mut self, area: RECT, ground: Ground) {
         crate::trace(|| format!("{ground:?}"));
-        let game = self.bars().any(|b| b.ground.game);
+        let games = |a: &App| (a.bars().any(|b| b.ground.game), a.bars().any(|b| b.ground.plays));
+        let game = games(self);
         let Some(b) = self.bars_mut().find(|b| b.screen.area == area) else { return };
         let (who, before) = (b.who, std::mem::replace(&mut b.ground, ground));
         // The keys belong to what fills the screen that is used, not to a film on another one.
@@ -107,7 +108,10 @@ impl App {
         crate::hotkeys::allow(!self.bars().any(|b| b.ground.fullscreen && Some(b.screen.area) == front));
         if ground == before { return }
         self.isle.stale |= ground.fullscreen != before.fullscreen;
-        if game != self.bars().any(|b| b.ground.game) { self.game_not = false; self.game_changed() }
+        let now = games(self);
+        // Whoever switched it off for a game does not have to do that again after looking at something else.
+        if game.0 != now.0 { self.game_not = false }
+        if game != now { self.game_changed() }
         self.bar.stale = true;
         if ground.fullscreen {
             if self.bar.who == who { self.close_peek() }

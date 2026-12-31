@@ -175,6 +175,8 @@ pub enum Mail {
     Font(std::result::Result<std::path::PathBuf, String>),
     /// What came of looking for the hidden icons.
     Tray(hidden::Found),
+    /// Icons that are not in the list of Windows yet.
+    Fresh(Vec<hidden::Icon>),
     /// About the film that is the wallpaper.
     Live(live::News),
     /// What lies behind a pane of glass now. Nothing when that is only the wallpaper.
@@ -237,6 +239,8 @@ pub struct App {
     pub moving: behind::Moving,
     /// Not for the game that runs now.
     pub game_not: bool,
+    /// What "Show desktop" put away, from the top, and when.
+    pub put_away: (Vec<isize>, Option<Instant>),
     pub screens: Vec<Screen>,
     pub desk: desk::Desk,
     pub panel: panel::Panel,
@@ -389,8 +393,8 @@ impl App {
 
     pub fn end(&mut self) { self.quit = true }
 
-    /// Whether everything live stands still, because a game runs or the user said so.
-    pub fn games(&self) -> bool { self.st.game || self.st.game_auto && self.bars().any(|b| b.ground.game) && !self.game_not }
+    /// Whether everything live stands still, because a game is played or the user said so.
+    pub fn games(&self) -> bool { self.st.game || self.st.game_auto && self.bars().any(|b| b.ground.plays) && !self.game_not }
 
     /// Switches that on or off. Off while a game runs means off until it ends.
     pub fn game_mode(&mut self) {
@@ -534,6 +538,7 @@ impl App {
 
     fn came(&mut self, window: isize) {
         if pretended().is_empty() { self.front(HWND(window as *mut _)); self.climb(false) }
+        self.took_out(window);
         if !self.st.bar.on { return self.look_around() }
         let mut process = 0;
         unsafe { GetWindowThreadProcessId(HWND(window as *mut _), Some(&mut process)); }
@@ -629,6 +634,7 @@ impl App {
             Mail::Guarded(yes) => self.guarded(yes),
             Mail::Font(file) => self.font_came(file),
             Mail::Tray(found) => self.panel.found(found),
+            Mail::Fresh(icons) => (self.panel.fresh, self.panel.stale) = (Some(icons), true),
             Mail::Sound(loud, muted) => if (loud, muted) != self.sound && !self.panel.sliding() {
                 self.sound = (loud, muted);
                 (self.bar.stale, self.panel.stale, self.isle.stale) = (true, true, true);
@@ -1125,6 +1131,7 @@ fn main() -> Result<()> {
             behind: HashMap::new(),
             moving: behind::Moving::new(make(Who::Wall, true)?),
             game_not: false,
+            put_away: (Vec::new(), None),
             screens,
             weather: weather::Forecast::load(),
             saved: store::State::default(),

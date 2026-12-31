@@ -2,6 +2,7 @@
 //! Explorer's own list, or presses the icons for whoever clicks on their names.
 //!
 //! - Windows 10 and the first Windows 11 keep them in a toolbar in a window of its own, `NotifyIconOverflowWindow`.
+//! - An icon that Windows never saw before first lies in another toolbar of the taskbar for about 45 seconds.
 //! - With "Always show all icons" that toolbar is empty, and they lie in the one of the taskbar, which Yugen hides.
 //! - Windows 11 since 22H2 draws them in `TopLevelWindowForOverflowXamlIsland`. Nothing can be read there before it is open, so
 //!   Explorer is asked to open it, by a press on the arrow of its taskbar.
@@ -36,9 +37,10 @@ static NEW: (AtomicI32, AtomicI32) = (AtomicI32::new(0), AtomicI32::new(0));
 /// Whether the taskbar of Windows is there for a moment because somebody asked for it.
 pub static LENT: AtomicBool = AtomicBool::new(false);
 
-/// What a pretended screen should show, from `SERENITY_TRAY`: `icons`, `nothing` or `unread`.
+/// What a pretended screen should show, from `SERENITY_TRAY`: `icons`, `nothing`, `unread`, or `fresh` for the list with new ones below.
 fn pretend() -> Option<Found> {
     Some(match std::env::var("SERENITY_TRAY").ok()?.as_str() {
+        "fresh" => return None,
         "icons" => Found::Icons(["Discord", "Steam", "Bluetooth devices", "OneDrive: up to date"].map(|n| Icon { name: n.into(), bar: 0, at: (0, 0) }).into()),
         "nothing" => Found::Nothing,
         _ => Found::Unread,
@@ -213,7 +215,24 @@ fn arrow() -> bool {
 /// The icons that lie in the taskbar itself.
 fn in_taskbar() -> Vec<Icon> {
     let Some(notes) = tray().and_then(|t| inside(t, w!("TrayNotifyWnd"))) else { return Vec::new() };
-    inside(notes, w!("SysPager")).and_then(|p| inside(p, w!("ToolbarWindow32"))).map(read).unwrap_or_default()
+    let mut all = inside(notes, w!("SysPager")).and_then(|p| inside(p, w!("ToolbarWindow32"))).map(read).unwrap_or_default();
+    all.extend(waiting().map(read).unwrap_or_default());
+    all
+}
+
+/// Where new icons lie until Windows puts them into its list.
+fn waiting() -> Option<HWND> { tray().and_then(|t| inside(t, w!("TrayNotifyWnd"))).and_then(|n| inside(n, w!("ToolbarWindow32"))) }
+
+/// Whether there are such.
+pub fn waits() -> bool {
+    if !crate::pretended().is_empty() { return std::env::var("SERENITY_TRAY").is_ok_and(|t| t == "fresh") }
+    waiting().and_then(|w| ask(w, TB_BUTTONCOUNT)).is_some_and(|n| n > 0)
+}
+
+/// Finds out what they are. The answer comes as mail, also when there are none.
+pub fn fresh() {
+    if !crate::pretended().is_empty() { return crate::send(Mail::Fresh(if waits() { ["Antigravity", "A program with a rather long name, and more"].map(|n| Icon { name: n.into(), bar: 0, at: (0, 0) }).into() } else { Vec::new() })) }
+    crate::aside(|| crate::send(Mail::Fresh(waiting().map(read).unwrap_or_default())));
 }
 
 /// What stands on the buttons of a toolbar of another program, the way screen readers get to know it.
@@ -311,6 +330,7 @@ mod tests {
         unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
         println!("list {:?}, laid {:?}, size {:?}, islands {}", icons(), laid(), size(), islands().len());
         println!("in the taskbar: {:?}", in_taskbar());
+        println!("new ones: {:?}", waiting().map(read));
         println!("in the list: {:?}", bar().map(read));
     }
 

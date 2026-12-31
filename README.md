@@ -46,7 +46,7 @@ Music with lyrics, a timer, volume, brightness and charging at the top of the sc
 
 <img src="pictures/wallpapers.jpg" alt="The fourteen wallpapers: Ribbon, Silk, Verde, Petal, Drift, Strand, Dusk, Ember, Bloom, Tide, Lagoon, Dune, Pearl and Graphite">
 
-Fourteen pictures come with Yugen, and twelve moving ones from [Afterglow](https://sharknado55.github.io/afterglow/). Or use your own video, or the one from Lively Wallpaper. Everything stands still while a game runs, and behind a maximized window if you like.
+Fourteen pictures come with Yugen, and twelve moving ones from [Afterglow](https://sharknado55.github.io/afterglow/). Or use your own video, or the one from Lively Wallpaper. Everything stands still while you play a game, and behind a maximized window if you like.
 
 ## Make it yours
 

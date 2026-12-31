@@ -40,6 +40,8 @@ pub struct Ground {
     pub covered: bool,
     /// A game runs somewhere, also in a window or minimized.
     pub game: bool,
+    /// It is what is used right now.
+    pub plays: bool,
 }
 
 pub fn title(window: HWND) -> String {
@@ -111,6 +113,32 @@ pub fn order(desk: HWND) -> Vec<(isize, Kin, bool)> {
     }
     list
 }
+
+/// The windows of programs that can be seen, from the top, and whether each is always on top. Below the desktop there are none.
+pub fn standing(desk: HWND) -> Vec<(isize, bool)> {
+    order(desk).into_iter().take_while(|o| o.1 != Kin::Desktop).filter(|o| o.1 == Kin::Other && belongs(HWND(o.0 as *mut _))).map(|o| (o.0, o.2)).collect()
+}
+
+/// Opens those of [windows] that are still minimized. The first one was in front, so it comes last.
+pub fn give_back(windows: Vec<isize>) {
+    let small = |w: isize| unsafe { IsWindow(HWND(w as *mut _)).as_bool() && IsWindowVisible(HWND(w as *mut _)).as_bool() && IsIconic(HWND(w as *mut _)).as_bool() };
+    let away: Vec<isize> = windows.into_iter().filter(|w| small(*w)).collect();
+    crate::trace(|| format!("{} windows did not come back by themselves", away.len()));
+    let Some(front) = away.first().copied() else { return };
+    crate::aside(move || {
+        for w in away.into_iter().rev() {
+            // The other way also reaches windows that run as administrator.
+            unsafe { if !ShowWindowAsync(HWND(w as *mut _), SW_RESTORE).as_bool() { SwitchToThisWindow(HWND(w as *mut _), true) } }
+            // Each one gets a moment, so that they lie in the same order again.
+            for _ in 0..12 { if !small(w) { break } std::thread::sleep(std::time::Duration::from_millis(20)) }
+        }
+        bring(front);
+    });
+}
+
+/// Which window is used: the one in [front], or the uppermost one while that is a panel of Yugen or of Windows. Nothing is used
+/// while somebody looks at the desktop. [apps] are those that can be seen, from the top.
+fn used(apps: &[isize], front: isize, desktop: bool) -> Option<isize> { if desktop { None } else { apps.iter().find(|a| **a == front).or(apps.first()).copied() } }
 
 /// Whether another program, such as Lively Wallpaper, shows something in the desktop of Windows, below the icons.
 pub fn guest(screens: &[RECT]) -> bool {
@@ -269,14 +297,26 @@ fn ground(screen: RECT, pill: RECT, edge: Edge, games: &mut crate::games::Games)
     let apps: Vec<HWND> = all.iter().map(|w| HWND(*w as *mut _)).filter(|w| belongs(*w)).collect();
     let mut g = Ground { game: games.any(apps.iter().copied()), ..Default::default() };
     let front = unsafe { GetForegroundWindow() };
+    let is_desktop = |w: HWND| matches!(class(w).as_str(), "WorkerW" | "Progman");
     let me = std::process::id();
     let over = |a: &RECT, b: &RECT| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+    if g.game {
+        let seen: Vec<isize> = all.iter().map(|w| HWND(*w as *mut _)).take_while(|w| !is_desktop(*w) || !unsafe { IsWindowVisible(*w) }.as_bool()).filter(|w| {
+            let mut r = RECT::default();
+            // While trying things out only what lies on the pretended screen counts.
+            apps.contains(w) && unsafe { !IsIconic(*w).as_bool() && (crate::pretended().is_empty() || GetWindowRect(*w, &mut r).is_ok() && over(&r, &screen)) }
+        }).map(|w| w.0 as isize).collect();
+        let real = crate::pretended().is_empty();
+        g.plays = used(&seen, if real { front.0 as isize } else { 0 }, real && is_desktop(front)).is_some_and(|w| games.is(HWND(w as *mut _)));
+    }
     for w in all {
         let w = HWND(w as *mut _);
         let mut process = 0;
         let mut r = RECT::default();
         unsafe {
             if IsIconic(w).as_bool() || !IsWindowVisible(w).as_bool() || GetWindowRect(w, &mut r).is_err() || !over(&r, &screen) { continue }
+            // "Show desktop" lifts the desktop above windows that can't be minimized. They cover nothing then.
+            if is_desktop(w) && shown(w) && r.left <= screen.left && r.top <= screen.top && r.right >= screen.right && r.bottom >= screen.bottom { break }
             GetWindowThreadProcessId(w, Some(&mut process));
         }
         if process == me || !shown(w) { continue }
@@ -523,6 +563,16 @@ mod tests {
     fn the_real_order_can_be_read() {
         let desk = unsafe { FindWindowExW(None, None, windows::core::w!("Progman"), None) }.unwrap();
         for (w, kin, top) in order(desk) { println!("{w} {kin:?} {top} {}", class(HWND(w as *mut _))) }
+    }
+
+    #[test]
+    fn a_game_only_counts_while_it_is_used() {
+        // In front, below a panel of Yugen (99), behind another window that is used, and while the desktop is.
+        assert_eq!(used(&[1, 2], 1, false), Some(1));
+        assert_eq!(used(&[1, 2], 99, false), Some(1));
+        assert_eq!(used(&[1, 2], 2, false), Some(2));
+        assert_eq!(used(&[1, 2], 9, true), None);
+        assert_eq!(used(&[], 99, false), None);
     }
 
     #[test]
