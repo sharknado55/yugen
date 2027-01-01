@@ -63,7 +63,7 @@ pub fn ask(what: Ask) {
 }
 
 /// What a program calls itself, or the name of its file.
-fn title(exe: &str) -> String {
+pub fn title(exe: &str) -> String {
     if exe.is_empty() { return "Windows".into() }
     let told = || unsafe {
         let file = crate::gpu::wide(exe);

@@ -122,6 +122,7 @@ pub fn draw(ui: &mut Ui, area: Rect, v: &View) -> Option<Rect> {
         let line = rect(x - 4.0, y, w + 8.0, slider::TALL);
         slider::draw(ui.p, line, v.seek, Track::Fill(white(0.92)));
         let at = v.to.unwrap_or(song.at());
+        ui.p.slides(line, "Place in the song", at as f32 / song.time.long as f32, "");
         let small = Style(13.0, 500.0, 0.0, 1.3);
         ui.p.text(&day::left(at - 999), x, y + 36.0, 80.0, small, white(0.75), Side::Left, 1);
         ui.p.text(&day::left(song.time.long - 999), x + w - 80.0, y + 36.0, 80.0, small, white(0.75), Side::Right, 1);

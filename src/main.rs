@@ -5,6 +5,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod agents;
 mod bar;
 mod bars;
 mod clips;
@@ -24,6 +25,7 @@ mod hidden;
 mod hotkeys;
 mod install;
 mod index;
+mod ink;
 mod isle;
 mod lay;
 mod letters;
@@ -32,11 +34,14 @@ mod live;
 mod media;
 mod more;
 mod motion;
+mod over;
 mod panel;
 mod player;
 mod land;
 mod pulse;
 mod wheel;
+mod say;
+mod scenes;
 mod sets;
 mod setup;
 mod shelf;
@@ -50,11 +55,18 @@ mod start;
 mod status;
 mod store;
 mod tasks;
+mod tile;
 mod touch;
 mod tray;
 mod ui;
 mod wall;
 mod weather;
+mod pills;
+mod spy;
+mod loads;
+mod ical;
+mod agenda;
+mod fresh;
 
 use std::{cell::RefCell, collections::{HashMap, VecDeque}, sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed}, sync::Mutex, time::{Duration, Instant}};
 use ui::Act;
@@ -76,14 +88,14 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The windows Yugen has.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-pub enum Who { Desk = 1, Panel = 2, Find = 3, Bar = 4, Peek = 5, Shots = 6, Start = 7, Isle = 8, Wall = 9, Switch = 10, Cards = 11, Bar2 = 12, Bar3 = 13, Bar4 = 14 }
+pub enum Who { Desk = 1, Panel = 2, Find = 3, Bar = 4, Peek = 5, Shots = 6, Start = 7, Isle = 8, Wall = 9, Switch = 10, Cards = 11, Bar2 = 12, Bar3 = 13, Bar4 = 14, Ring = 15, Over = 16, Flock = 17, Fly = 18, Ink = 19 }
 impl Who { pub fn bar(self) -> bool { matches!(self, Who::Bar | Who::Bar2 | Who::Bar3 | Who::Bar4) } }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Mouse { Move, Down, Up, Right, Middle, Leave }
 
 #[derive(Debug)]
-enum Event {
+pub enum Event {
     Mouse(Who, Mouse, f32, f32),
     Wheel(Who, f32),
     Finger(Who, touch::Touch, f32, f32),
@@ -100,8 +112,14 @@ enum Event {
     Wallpaper,
     /// Another window came to the front.
     Front(isize),
+    /// Some window came up above others.
+    Order,
+    /// A window went down to the taskbar or came up from there.
+    Sunk,
     /// Some window was moved, resized, maximized.
     Moved,
+    /// The pointer took a window by its title or its edge, or let it go.
+    Hold(isize, bool),
     /// Something is being dragged in another program, or was.
     Drag(bool),
     /// Another program put something into the desktop.
@@ -112,6 +130,8 @@ enum Event {
     TrayShown,
     Power,
     Mail,
+    /// Another program clicked here on somebody's behalf.
+    Agent,
     /// Yugen was started a second time.
     Again,
     Quit,
@@ -136,6 +156,15 @@ pub enum Mail {
     Number(usize, bool),
     /// Alt + Tab, and the keys that go with it.
     Switch(switch::Turn),
+    /// Win and a key, for the windows that share the screen, or for the overview.
+    /// New keys were pressed in the settings.
+    Bound(u32, u32),
+    Tile(tile::Turn),
+    /// A new window has drawn something, or never will.
+    Drawn(isize),
+    /// How many clear pixels this window has is known now.
+    Rims(isize),
+    Over,
     /// The Windows key alone.
     Start,
     Status(status::Status),
@@ -143,6 +172,9 @@ pub enum Mail {
     /// What is playing. The cover comes only with a new song.
     Song(Option<media::Song>, Option<Option<media::Cover>>),
     Photo(String, Option<index::Picture>),
+    /// Two wallpapers that become one another, and two small ones to try that with.
+    Ink(Box<ink::Pots>),
+    Samples([Option<index::Picture>; 2]),
     Shelf(shelf::News),
     /// Something was copied.
     Copied(Vec<clips::What>),
@@ -183,6 +215,12 @@ pub enum Mail {
     Behind(Who, Option<wall::Raw>),
     /// The screen was turned off or on.
     Dark(bool),
+    /// Something for the pills beside the island.
+    Pill(pills::Told),
+    /// A program reads the windows of Yugen, or presses something in them.
+    Asked(say::Asked),
+    /// An order from a command line, and where the answer goes.
+    Order(String, agents::Back),
 }
 
 thread_local! {
@@ -192,6 +230,8 @@ static MAIL: Mutex<Vec<Mail>> = Mutex::new(Vec::new());
 static DESK: AtomicIsize = AtomicIsize::new(0);
 /// The window with the film, while there is one.
 pub static WALL: AtomicIsize = AtomicIsize::new(0);
+/// The window in which one wallpaper becomes another one. It lies above the one with the film.
+pub static INK: AtomicIsize = AtomicIsize::new(0);
 /// Whether the shelf wants to know what is copied.
 pub static KEEPS: AtomicBool = AtomicBool::new(false);
 /// While true, the desktop window may lie above others, see [App::front].
@@ -237,8 +277,10 @@ pub struct App {
     /// What glass shows where programs lie behind it.
     pub behind: HashMap<Who, wall::Scene>,
     pub moving: behind::Moving,
+    pub ink: ink::Ink,
     /// Not for the game that runs now.
     pub game_not: bool,
+    pub calm: agents::Calm,
     /// What "Show desktop" put away, from the top, and when.
     pub put_away: (Vec<isize>, Option<Instant>),
     pub screens: Vec<Screen>,
@@ -258,7 +300,13 @@ pub struct App {
     rests: Option<Who>,
     pub start: start::Start,
     pub switch: switch::Switch,
+    pub tiles: tile::Tiles,
+    pub over: over::Over,
+    /// The scene that is being put together, and how many there were.
+    pub scene_run: Option<scenes::Run>,
+    pub scene_turn: u32,
     pub isle: isle::Isle,
+    pub news: pills::News,
     /// How loud it is from 0 to 1, and whether it is muted.
     pub sound: (f32, bool),
     pub status: status::Status,
@@ -296,6 +344,8 @@ pub struct App {
     second: u16,
     /// Set while a look at the windows is already planned.
     looking: bool,
+    /// It looks once more soon whether something still fills the screen.
+    doubts: bool,
     sorting: bool,
     pub weather: Vec<weather::Forecast>,
     /// Places that are being asked about, and when to ask again after it went wrong.
@@ -341,6 +391,7 @@ impl App {
     }
 
     fn read_wallpaper(&mut self) {
+        if self.ink.busy() { return }
         if self.reading.0 { self.reading.1 = true; return }
         self.reading = (true, false);
         self.wallpaper = std::fs::metadata(wall::kept()).and_then(|m| m.modified()).ok();
@@ -348,7 +399,7 @@ impl App {
         aside(move || send(Mail::Wall(wall::read(all, &look, clear))));
     }
 
-    fn all_stale(&mut self) {
+    pub fn all_stale(&mut self) {
         self.desk.stale();
         (self.panel.stale, self.find.stale, self.start.stale, self.bar.stale, self.isle.stale) = (true, true, true, true, true);
         self.bar.peek_stale();
@@ -420,6 +471,10 @@ impl App {
         self.start.drop_layers();
         self.isle.drop_layers();
         self.switch.drop_layers();
+        self.tiles.drop_layers();
+        self.over.drop_layers();
+        self.ink_closes();
+        self.ink.drop_layers();
         self.gpu = gpu::Gpu::new()?;
         self.gpu.write_in(&self.st.look.font);
         self.desk.attach(&self.gpu)?;
@@ -429,6 +484,8 @@ impl App {
         self.start.attach(&self.gpu)?;
         self.isle.attach(&self.gpu)?;
         self.switch.attach(&self.gpu)?;
+        self.tiles.attach(&self.gpu)?;
+        self.over.attach(&self.gpu)?;
         self.start_icons();
         self.sort_windows();
         self.settle(true);
@@ -448,7 +505,8 @@ impl App {
             Event::Mouse(who @ (Who::Peek | Who::Shots), kind, x, y) => self.peek_mouse(who, kind, x, y),
             Event::Mouse(Who::Start, kind, x, y) => self.start_mouse(kind, x, y),
             Event::Mouse(Who::Isle, kind, x, y) => self.isle_mouse(kind, x, y),
-            Event::Mouse(Who::Wall, ..) => {}
+            Event::Mouse(Who::Wall | Who::Ring | Who::Fly | Who::Ink, ..) => {}
+            Event::Mouse(Who::Over | Who::Flock, kind, x, y) => self.over_mouse(kind, x, y),
             Event::Mouse(who @ (Who::Switch | Who::Cards), kind, x, y) => self.switch_mouse(who, kind, x, y),
             Event::Finger(who, what, x, y) => self.finger(who, what, x, y),
             Event::Wheel(Who::Isle, by) => self.isle_wheel(by),
@@ -464,12 +522,15 @@ impl App {
             Event::Key(Who::Desk, key) => if key == VK_ESCAPE { self.edit(false) },
             Event::Key(Who::Panel, key) => self.panel_key(key),
             Event::Key(Who::Find, key) => self.find_key(key),
+            Event::Key(Who::Over, key) => self.over_key(key),
             Event::Key(..) => {}
             Event::Char(Who::Panel, c) => self.panel_char(c),
             Event::Char(Who::Find, c) => self.find_char(c),
+            Event::Char(Who::Over, c) => self.over_char(c),
             Event::Char(..) => {}
-            Event::Active(Who::Panel, false) => { self.panel_away(); self.start_gone() }
-            Event::Active(Who::Find, false) => self.close_find(),
+            Event::Active(Who::Panel, false) => { self.panel_away(); self.start_gone(); self.find_gone() }
+            Event::Active(Who::Find, false) => self.find_gone(),
+            Event::Active(Who::Over, false) => self.over_gone(),
             Event::Active(..) => {}
             Event::Lost(who) if who.bar() => if who == self.bar.who { self.bar_lost() },
             Event::Lost(_) => { self.carry_lost(); self.desk_lost() }
@@ -498,10 +559,11 @@ impl App {
                     self.settle(true);
                     self.place_bar();
                     self.place_isle();
-                    if moved { self.read_wallpaper() }
+                    if moved { self.ink_closes(); self.read_wallpaper() }
+                    self.tile_look();
                 }
             }
-            Event::Wallpaper => self.read_wallpaper(),
+            Event::Wallpaper => { self.ink_told(); self.read_wallpaper() }
             Event::Front(window) => {
                 self.came(window);
                 if !pretended().is_empty() { return }
@@ -514,16 +576,21 @@ impl App {
                 }
             }
             // It looks at once, so the bar moves together with a window that is maximized, and once more when things are quiet.
+            Event::Order => self.tile_risen(),
+            Event::Sunk => self.tile_sunk(),
             Event::Guest => { self.look_for_guest(); self.after(1500, ui::act(|a| a.look_for_guest())) }
             Event::Drag(on) => self.isle_drag(on),
-            Event::Moved => if { trace(|| "window moved".into()); self.poke_eyes(); self.minds() } && !self.looking {
+            Event::Hold(window, on) => self.tile_hold(window, on),
+            Event::Moved => if { self.tile_moved(); true } && { trace(|| "window moved".into()); self.poke_eyes(); self.minds() } && !self.looking {
                 self.looking = true;
                 self.look_around();
                 self.after(50, ui::act(|a| { a.looking = false; a.look_around() }));
             },
             Event::Shell(what, window) => match what {
+                // Windows is about to draw how it goes down to the taskbar or comes back.
+                5 => self.tile_sunk(),
                 0x8006 => self.bar_calls(window),
-                1 | 2 | 6 => if self.st.bar.on && !self.sorting {
+                1 | 2 | 6 => if { if what != 6 { self.tile_news(what == 1) } true } && self.st.bar.on && !self.sorting {
                     self.sorting = true;
                     self.look_around();
                     self.after(if what == 6 { 200 } else { 60 }, ui::act(|a| { a.sorting = false; tasks::see(tasks::See::Windows); a.look_around() }));
@@ -533,6 +600,7 @@ impl App {
             Event::TrayShown => self.tray_came(),
             Event::Power => if self.minds() { status::ask(status::Ask::Look) },
             Event::Mail => for mail in std::mem::take(&mut *MAIL.lock().unwrap()) { self.read(mail) },
+            Event::Agent => self.calm_for(),
             Event::Again => self.open(panel::Page::Settings),
             Event::Quit => self.quit = true,
         }
@@ -540,6 +608,7 @@ impl App {
 
     fn came(&mut self, window: isize) {
         if pretended().is_empty() { self.front(HWND(window as *mut _)); self.climb(false) }
+        self.tile_front(window);
         self.took_out(window);
         if !self.st.bar.on { return self.look_around() }
         let mut process = 0;
@@ -551,7 +620,13 @@ impl App {
 
     fn read(&mut self, mail: Mail) {
         match mail {
-            Mail::Wall(raw) => {
+            // It was read before another one was chosen.
+            Mail::Wall(_) if self.ink.busy() => self.reading = (false, false),
+            Mail::Wall(mut raw) => {
+                let t = std::mem::take(&mut raw.tiny);
+                // While a film plays, the corners of the windows take their colour from that.
+                if !self.moving.film_plays() { self.tiles.wall = (geo::rect(raw.x as f32, raw.y as f32, raw.w as f32, raw.h as f32), t.0, t.1, t.2) }
+                self.tiles.repaint();
                 if !self.moving.film_plays() {
                     // The old pictures go first, so there are never two of them.
                     self.scene = wall::Scene::empty(self.st.look.clone());
@@ -563,6 +638,11 @@ impl App {
                 if again { self.read_wallpaper() }
             }
             Mail::Live(news) => self.film_news(news),
+            Mail::Ink(pots) => self.ink_ready(*pots),
+            Mail::Samples(pictures) => self.ink_samples(pictures),
+            Mail::Pill(told) => self.pill_told(told),
+            Mail::Asked(what) => self.asked(what),
+            Mail::Order(line, back) => { let said = self.order(&line); let _ = back.send(said); }
             Mail::Behind(who, raw) => self.saw(who, raw),
             Mail::Dark(on) => self.moving.dark = on,
             Mail::Land(x, y) => self.land_clicked(x, y),
@@ -617,7 +697,12 @@ impl App {
                 self.panel.stale = true;
             } else { self.photo(file, picture) },
             Mail::Heard => {}
+            Mail::Drawn(w) => self.tile_drawn(w),
+            Mail::Rims(w) => self.tile_rims(w),
             Mail::Switch(what) => self.switch(what),
+            Mail::Tile(turn) => self.tile_key(turn),
+            Mail::Bound(mods, key) => self.bound(mods, key),
+            Mail::Over => self.toggle_over(),
             Mail::Lyrics(title, artist, from, lines) => self.sung(title, artist, from, lines),
             Mail::Mix(mix) => self.mixed(mix),
             Mail::Ears(name, left, worn) => self.ears(name, left, worn),
@@ -630,6 +715,8 @@ impl App {
             Mail::Setup(setup) => self.imported(setup),
             Mail::Pinned(pins) => self.pinned(pins),
             Mail::Start => { self.bar_here(); self.toggle_start() }
+            // While trying things out a video is chosen without the window of Windows for that.
+            Mail::Number(57, _) => if let Ok(file) = std::fs::read_to_string(store::State::folder().join("film.txt")) { if file.is_empty() { self.film_ends() } else { self.set_film(file) } }
             Mail::Number(app, new) => { self.bar_here(); self.number(app, new) }
             Mail::Windows(list) => self.windows_came(list),
             Mail::Ground(screen, ground) => if self.st.bar.on || self.st.isle.on { self.stand(screen, ground) },
@@ -687,6 +774,7 @@ impl App {
         if time.wMinute != self.minute {
             self.minute = time.wMinute;
             self.look_for_guest();
+            say::rest();
             self.desk.stale();
             (self.bar.stale, self.isle.stale) = (true, true);
             if self.minds() || self.shows(store::Kind::System) { status::ask(status::Ask::Look) }
@@ -695,6 +783,8 @@ impl App {
             if std::fs::metadata(wall::kept()).and_then(|m| m.modified()).ok() != self.wallpaper { self.read_wallpaper() }
         }
         self.ask_weather();
+        self.agenda_clock();
+        self.fresh_clock();
         if !self.listens && (self.shows(store::Kind::Music) || self.st.isle.on && self.st.isle.music || self.st.bar.on && self.st.bar.has(store::Part::Music)) {
             self.listens = true;
             media::ask(media::Ask::Look);
@@ -775,7 +865,7 @@ impl App {
     fn blink(&mut self) -> Option<Duration> {
         let now = Instant::now();
         let mut next = None;
-        for (on, since, stale) in [(self.panel.typing(), &mut self.panel.blink, &mut self.panel.stale), (self.find.open, &mut self.find.blink, &mut self.find.stale), (self.start.open, &mut self.start.blink, &mut self.start.stale)] {
+        for (on, since, stale) in [(self.panel.typing(), &mut self.panel.blink, &mut self.panel.stale), (self.over.open, &mut self.over.blink, &mut self.over.stale), (self.find.open, &mut self.find.blink, &mut self.find.stale), (self.start.open, &mut self.start.blink, &mut self.start.stale)] {
             if !on { continue }
             if now >= since.1 { *since = (!since.0, now + Duration::from_millis(530)); *stale = true }
             next = Some(since.1.saturating_duration_since(now).min(next.unwrap_or(Duration::MAX)));
@@ -800,7 +890,9 @@ impl App {
             if self.st != self.saved {
                 self.st.keep();
                 if self.st.look != self.saved.look || self.st.clear() != self.saved.clear() { self.wear() }
+                if self.st.agents != self.saved.agents { self.orders_look() }
                 let isle = self.st.isle != self.saved.isle;
+                if self.st.order != self.saved.order { self.tile_tuned() }
                 self.saved = self.st.clone();
                 if isle { self.place_isle() }
                 self.settle(false);
@@ -815,9 +907,21 @@ impl App {
             last = Instant::now();
             let passed = passed * motion::PACE.get();
             let drawn = Instant::now();
-            let moving = self.desk_frame(passed) | self.panel_frame(passed) | self.find_frame(passed) | self.start_frame(passed) | self.peek_frame(passed) | self.bars_frame(passed) | self.isle_frame(passed) | self.switch_frame(passed);
+            // While one wallpaper becomes another one, each thing has the accent of the one that is behind it.
+            let flows = self.ink_frame(passed);
+            self.ink_tint(Who::Panel);
+            let panel = self.panel_frame(passed);
+            self.ink_tint(Who::Start);
+            let (start, bars) = (self.start_frame(passed), self.bars_frame(passed));
+            self.ink_tint(Who::Isle);
+            let isle = self.isle_frame(passed);
+            self.ink_tint(Who::Desk);
+            let desk = self.desk_frame(passed);
+            let small = self.find_frame(passed) | self.peek_frame(passed) | self.switch_frame(passed);
             // After the others, because they say where it is.
-            let moving = moving | self.wave_frame(passed);
+            let (waves, tiles) = (self.wave_frame(passed), self.tile_frame(passed) | self.over_frame(passed));
+            let moves = [flows, panel, start, bars, isle, desk, small, waves, tiles];
+            let moving = moves.contains(&true);
             self.watch();
             let shown = self.gpu.commit();
             let work = drawn.elapsed();
@@ -825,7 +929,7 @@ impl App {
             if moving {
                 if beat == 0.0 { beat = self::beat() }
                 self.gpu.wait();
-                trace(|| format!("frame: drawn in {:.1}, shown after {:.1}, last picture {:.1} ago", work.as_secs_f32() * 1e3, last.elapsed().as_secs_f32() * 1e3, self.gpu.age()));
+                trace(|| format!("frame: drawn in {:.1}, shown after {:.1}, last picture {:.1} ago, by {}", work.as_secs_f32() * 1e3, last.elapsed().as_secs_f32() * 1e3, self.gpu.age(), moves.map(|m| if m { '1' } else { '0' }).iter().collect::<String>()));
                 continue;
             }
             beat = 0.0;
@@ -908,12 +1012,13 @@ pub fn come(window: HWND) {
     }
 }
 
-fn note(event: Event) { EVENTS.with_borrow_mut(|e| e.push_back(event)) }
+pub fn note(event: Event) { EVENTS.with_borrow_mut(|e| e.push_back(event)) }
 
 unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let who = match GetWindowLongPtrW(hwnd, GWLP_USERDATA) { 1 => Who::Desk, 2 => Who::Panel, 3 => Who::Find, 4 => Who::Bar, 5 => Who::Peek, 6 => Who::Shots, 7 => Who::Start, 8 => Who::Isle, 10 => Who::Switch, 11 => Who::Cards, 12 => Who::Bar2, 13 => Who::Bar3, 14 => Who::Bar4, 9 if msg == WM_WINDOWPOSCHANGING => Who::Wall, _ => return DefWindowProcW(hwnd, msg, wp, lp) };
+    let who = match GetWindowLongPtrW(hwnd, GWLP_USERDATA) { 1 => Who::Desk, 2 => Who::Panel, 3 => Who::Find, 4 => Who::Bar, 5 => Who::Peek, 6 => Who::Shots, 7 => Who::Start, 8 => Who::Isle, 10 => Who::Switch, 15 => Who::Ring, 16 => Who::Over, 17 => Who::Flock, 11 => Who::Cards, 12 => Who::Bar2, 13 => Who::Bar3, 14 => Who::Bar4, 9 if msg == WM_WINDOWPOSCHANGING => Who::Wall, _ => return DefWindowProcW(hwnd, msg, wp, lp) };
     let (x, y) = ((lp.0 & 0xFFFF) as i16 as f32, (lp.0 >> 16 & 0xFFFF) as i16 as f32);
     let mouse = |kind| note(Event::Mouse(who, kind, x, y));
+    if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && agents::injected() { note(Event::Agent) }
     match msg {
         WM_MOUSEMOVE => {
             // Without asking each time, Windows would not say when the pointer leaves.
@@ -935,8 +1040,13 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             let flags = wp.0 >> 16;
             if what == touch::Touch::Gone || flags & 0x2000 != 0 && (what != touch::Touch::Move || flags & 0x4 != 0) { note(Event::Finger(who, what, at.x as f32, at.y as f32)) }
         }
-        WM_POINTERACTIVATE if who.bar() || matches!(who, Who::Desk | Who::Peek | Who::Shots | Who::Isle | Who::Switch | Who::Cards) => return LRESULT(PA_NOACTIVATE as isize),
-        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => { SetCapture(hwnd); mouse(Mouse::Down) }
+        WM_POINTERACTIVATE if who.bar() || matches!(who, Who::Desk | Who::Peek | Who::Shots | Who::Isle | Who::Switch | Who::Cards | Who::Flock) => return LRESULT(PA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            SetCapture(hwnd);
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_ok() { ink::touched(r.left as f32 + x, r.top as f32 + y) }
+            mouse(Mouse::Down)
+        }
         WM_LBUTTONUP => { mouse(Mouse::Up); let _ = ReleaseCapture(); }
         WM_RBUTTONUP => mouse(Mouse::Right),
         WM_MBUTTONUP => mouse(Mouse::Middle),
@@ -944,7 +1054,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_CAPTURECHANGED => note(Event::Lost(who)),
         WM_MOUSEWHEEL => note(Event::Wheel(who, (wp.0 >> 16) as i16 as f32 / 120.0)),
         // The desktop and the bar never come to the front because of a click.
-        WM_MOUSEACTIVATE if who.bar() || matches!(who, Who::Desk | Who::Peek | Who::Shots | Who::Isle | Who::Switch | Who::Cards) => return LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEACTIVATE if who.bar() || matches!(who, Who::Desk | Who::Peek | Who::Shots | Who::Isle | Who::Switch | Who::Cards | Who::Flock) => return LRESULT(MA_NOACTIVATE as isize),
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             note(Event::Key(who, VIRTUAL_KEY(wp.0 as u16)));
             if msg == WM_SYSKEYDOWN { return DefWindowProcW(hwnd, msg, wp, lp) }
@@ -965,7 +1075,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             place.hwndInsertAfter = HWND_BOTTOM;
             place.flags &= !SWP_NOZORDER;
             // A film lies even lower.
-            let wall = HWND(WALL.load(Relaxed) as *mut _);
+            let wall = HWND(match INK.load(Relaxed) { 0 => WALL.load(Relaxed), ink => ink } as *mut _);
             if !wall.is_invalid() {
                 match GetWindow(wall, GW_HWNDPREV) { Ok(above) if above != hwnd => place.hwndInsertAfter = above, _ => place.flags |= SWP_NOZORDER }
             }
@@ -977,6 +1087,7 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             place.flags &= !SWP_NOZORDER;
             return LRESULT(0);
         }
+        WM_GETOBJECT => return say::answer(who, hwnd, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
         WM_HOTKEY => note(Event::Search),
         WM_DISPLAYCHANGE | WM_DPICHANGED if who == Who::Desk => note(Event::Screens),
         WM_SETTINGCHANGE if who == Who::Desk => match SYSTEM_PARAMETERS_INFO_ACTION(wp.0 as u32) {
@@ -998,7 +1109,8 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_CLIPBOARDUPDATE => { if KEEPS.load(Relaxed) { clips::came() } }
         WM_ENDSESSION if wp.0 != 0 => note(Event::Quit),
         MAIL_CAME => note(Event::Mail),
-        NUMBER if !pretended().is_empty() => send(if (80..84).contains(&wp.0) { note(Event::Finger(who, [touch::Touch::Down, touch::Touch::Move, touch::Touch::Up, touch::Touch::Gone][wp.0 - 80], x, y)); Mail::Heard } else if wp.0 == 97 { Mail::Copied(clips::pretend()) } else if wp.0 == 96 { note(Event::Drag(lp.0 == 1)); Mail::Heard } else if wp.0 == 99 { Mail::Start } else if wp.0 == 98 { Mail::Haul(who, (lp.0 != -1).then_some((x, y))) } else if wp.0 >= 90 { Mail::Switch([switch::Turn::Next, switch::Turn::Last, switch::Turn::Row(1), switch::Turn::Take, switch::Turn::Leave][(wp.0 - 90).min(4)]) } else { Mail::Number(wp.0, lp.0 != 0) }),
+        NUMBER if !pretended().is_empty() && wp.0 == 56 => tile::POINTER.with(|p| p.set(Some((x as i32 + pretended()[0].area.left, y as i32 + pretended()[0].area.top)))),
+        NUMBER if !pretended().is_empty() => send(if (80..84).contains(&wp.0) { note(Event::Finger(who, [touch::Touch::Down, touch::Touch::Move, touch::Touch::Up, touch::Touch::Gone][wp.0 - 80], x, y)); Mail::Heard } else if wp.0 == 97 { Mail::Copied(clips::pretend()) } else if wp.0 == 96 { note(Event::Drag(lp.0 == 1)); Mail::Heard } else if wp.0 == 99 { Mail::Start } else if wp.0 == 98 { Mail::Haul(who, (lp.0 != -1).then_some((x, y))) } else if (60..80).contains(&wp.0) { use tile::{Turn::*, Way::*}; let way = [Left, Right, Up, Down][(lp.0 & 3) as usize]; Mail::Tile([OnOff, Go(way), Move(way), Push(way), Loose, Cut, Next, Close][(wp.0 - 60).min(7)]) } else if wp.0 == 58 { Mail::Over } else if wp.0 == 59 { note(Event::Front(lp.0)); Mail::Heard } else if wp.0 >= 90 { Mail::Switch([switch::Turn::Next, switch::Turn::Last, switch::Turn::Row(1), switch::Turn::Take, switch::Turn::Leave][(wp.0 - 90).min(4)]) } else { Mail::Number(wp.0, lp.0 != 0) }),
         TRAY => note(Event::Tray(lp.0 as u32 & 0xFFFF)),
         WM_CLOSE => return LRESULT(0),
         _ if msg == shell() => note(Event::Shell(wp.0 as u32, lp.0)),
@@ -1015,11 +1127,15 @@ fn shell() -> u32 { static K: std::sync::OnceLock<u32> = std::sync::OnceLock::ne
 fn explorer() -> u32 { static K: std::sync::OnceLock<u32> = std::sync::OnceLock::new(); known(w!("TaskbarCreated"), &K) }
 
 unsafe extern "system" fn front(_: HWINEVENTHOOK, what: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
+    // Windows says it about the desktop when a window comes up, also when it was in use before.
+    if what == EVENT_OBJECT_REORDER { if window == GetDesktopWindow() { EVENTS.with_borrow_mut(|e| if !matches!(e.back(), Some(Event::Order)) { e.push_back(Event::Order) }) } return }
     if object != 0 || child != 0 { return }
     match what {
         EVENT_SYSTEM_FOREGROUND => note(Event::Front(window.0 as isize)),
         // OLE catches the mouse with a window of its own while something is dragged. No other news of that comes from every program.
         EVENT_SYSTEM_CAPTURESTART | EVENT_SYSTEM_CAPTUREEND => if tasks::class(window) == "CLIPBRDWNDCLASS" { note(Event::Drag(what == EVENT_SYSTEM_CAPTURESTART)) },
+        EVENT_SYSTEM_MOVESIZESTART | EVENT_SYSTEM_MOVESIZEEND => note(Event::Hold(window.0 as isize, what == EVENT_SYSTEM_MOVESIZESTART)),
+        EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND => note(Event::Sunk),
         EVENT_OBJECT_SHOW => if tasks::is_tray(window.0 as isize) { note(Event::TrayShown) },
         // That is how other programs put their wallpaper into the desktop.
         EVENT_OBJECT_PARENTCHANGE => if matches!(tasks::class(GetAncestor(window, GA_ROOT)).as_str(), "WorkerW" | "Progman") { note(Event::Guest) },
@@ -1028,10 +1144,10 @@ unsafe extern "system" fn front(_: HWINEVENTHOOK, what: u32, window: HWND, objec
 }
 
 /// Things only move when Windows and the user both want it.
-fn animations(wanted: bool) {
+pub fn animations(wanted: bool) {
     let mut on = BOOL(1);
     unsafe { let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as *mut _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)); }
-    motion::MOVES.set(on.as_bool() && wanted);
+    motion::MOVES.set(on.as_bool() && wanted && !agents::STILL.load(Relaxed));
 }
 
 /// Makes one of the windows, still hidden. Those without [glass] are for the live pictures, which Windows draws below glass.
@@ -1040,10 +1156,11 @@ fn make(who: Who, glass: bool) -> Result<HWND> {
         let me = GetModuleHandleW(None)?;
         let style = if glass { WS_EX_NOREDIRECTIONBITMAP } else { WINDOW_EX_STYLE(0) } | WS_EX_TOOLWINDOW | match who { Who::Desk => WS_EX_NOACTIVATE,
             // Clicks go through the film to the desktop of Windows.
-            Who::Wall => WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED, Who::Bar | Who::Bar2 | Who::Bar3 | Who::Bar4 | Who::Peek | Who::Shots | Who::Isle | Who::Switch | Who::Cards => WS_EX_NOACTIVATE | WS_EX_TOPMOST, _ => WS_EX_TOPMOST };
+            Who::Wall | Who::Ring | Who::Fly | Who::Ink => WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED, Who::Bar | Who::Bar2 | Who::Bar3 | Who::Bar4 | Who::Peek | Who::Shots | Who::Isle | Who::Switch | Who::Cards | Who::Flock => WS_EX_NOACTIVATE | WS_EX_TOPMOST, _ => WS_EX_TOPMOST };
         let made = CreateWindowExW(style, w!("Yugen"), w!("Yugen"), WS_POPUP, 0, 0, 1, 1, None, None, me, None)?;
         SetWindowLongPtrW(made, GWLP_USERDATA, who as isize);
-        if who == Who::Wall { SetLayeredWindowAttributes(made, COLORREF(0), 255, LWA_ALPHA)? }
+        say::home(who, made);
+        if matches!(who, Who::Wall | Who::Ring | Who::Fly | Who::Ink) { SetLayeredWindowAttributes(made, COLORREF(0), 255, LWA_ALPHA)? }
         Ok(made)
     }
 }
@@ -1062,8 +1179,11 @@ fn main() -> Result<()> {
         tasks::guard(process.parse().unwrap_or(0), window.split(',').filter_map(|w| w.parse().ok()).collect());
         return Ok(());
     } }
+    if let Some(how) = agents::asked(&words) { std::process::exit(how) }
     remember_crashes();
-    if let Some(removes) = install::asked(&words) { return setup::run(removes) }
+    // A Yugen that runs has fetched this one. Only when something goes wrong a window comes.
+    if let Some(old) = install::updates(&words) { return install::replace(old).or_else(|why| setup::run(false, Some(why))) }
+    if let Some(removes) = install::asked(&words) { return setup::run(removes, None) }
     unsafe {
         // Both names are from when it was called Serenity, so the old one and the new one never run side by side.
         let _lock = CreateMutexW(None, true, w!("Local\\SerenityForWindows"))?;
@@ -1102,8 +1222,12 @@ fn main() -> Result<()> {
             rests: None,
             bar: bar::Bar::new(&gpu, Who::Bar, make(Who::Bar, true)?, [make(Who::Peek, true)?, make(Who::Shots, false)?], screens.iter().find(|s| s.main).unwrap_or(&screens[0]).clone())?,
             start: start::Start::new(&gpu, make(Who::Start, true)?)?,
+            scene_run: None, scene_turn: 0,
+            over: over::Over::new(&gpu, make(Who::Over, true)?, make(Who::Flock, false)?)?,
+            tiles: tile::Tiles::new(&gpu, make(Who::Ring, true)?, make(Who::Fly, false)?)?,
             switch: switch::Switch::new(&gpu, make(Who::Switch, true)?, make(Who::Cards, false)?)?,
             isle: isle::Isle::new(&gpu, make(Who::Isle, true)?, screens.iter().find(|s| s.main).unwrap_or(&screens[0]).clone())?,
+            news: Default::default(),
             sound: (0.0, false),
             song: None,
             tune: player::Tune::new(),
@@ -1126,7 +1250,7 @@ fn main() -> Result<()> {
             mix: mixer::Mix::default(),
             wave: wave::Wave::default(),
             lyrics: Default::default(),
-            looking: false,
+            looking: false, doubts: false,
             sorting: false,
             desk: desk::Desk::new(&gpu, desk)?,
             panel: panel::Panel::new(&gpu, make(Who::Panel, true)?)?,
@@ -1134,7 +1258,9 @@ fn main() -> Result<()> {
             scene: wall::Scene::empty(st.look.clone()),
             behind: HashMap::new(),
             moving: behind::Moving::new(make(Who::Wall, true)?),
+            ink: ink::Ink::new(make(Who::Ink, true)?),
             game_not: false,
+            calm: Default::default(),
             put_away: (Vec::new(), None),
             screens,
             weather: weather::Forecast::load(),
@@ -1157,7 +1283,7 @@ fn main() -> Result<()> {
         app.settle(true);
         app.listen(true);
         tray::add(desk);
-        for what in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND, EVENT_OBJECT_PARENTCHANGE] { SetWinEventHook(what, what, None, Some(front), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS); }
+        for what in [EVENT_SYSTEM_FOREGROUND, EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_REORDER, EVENT_SYSTEM_CAPTURESTART, EVENT_SYSTEM_CAPTUREEND, EVENT_OBJECT_PARENTCHANGE, EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND] { SetWinEventHook(what, what, None, Some(front), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS); }
         let _ = RegisterShellHookWindow(desk);
         if pretended().is_empty() { let _ = windows::Win32::System::DataExchange::AddClipboardFormatListener(desk); }
         if pretended().is_empty() { for what in [&GUID_VIDEO_CURRENT_MONITOR_BRIGHTNESS, &GUID_CONSOLE_DISPLAY_STATE] { let _ = RegisterPowerSettingNotification(HANDLE(desk.0), what, DEVICE_NOTIFY_WINDOW_HANDLE); } }
@@ -1171,6 +1297,9 @@ fn main() -> Result<()> {
         app.place_isle();
         if app.minds() { status::ask(status::Ask::Look) }
         if app.st.bar.on { app.set_bar(true) } else { tasks::free_strip(None); }
+        app.hear_keys();
+        app.orders_look();
+        app.tile_look();
         if !app.st.welcomed || tour { app.open(panel::Page::Hello(0)) }
         app.run();
         if app.st.bar.on { app.end_bar() }

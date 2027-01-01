@@ -8,6 +8,8 @@ use crate::gpu::*;
 use crate::lyrics::Stand;
 use crate::motion::*;
 use crate::panel::Page;
+use crate::pills::{holds, Pills};
+use crate::say::{Kind as Says, Spot};
 use crate::slider::Glider;
 use crate::status::Net;
 use crate::behind::seen;
@@ -22,8 +24,9 @@ use windows::Win32::Graphics::DirectComposition::IDCompositionTarget;
 use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-/// The room it has at the top of the screen, in dp.
-const ROOM: (f32, f32) = (620.0, 420.0);
+/// The room it has at the top of the screen with the pills beside it, in dp, and how much of that is for itself.
+const ROOM: (f32, f32) = (1240.0, 420.0);
+const WIDE: f32 = 620.0;
 /// How high it is while it is small.
 const SMALL_HIGH: f32 = 34.0;
 /// How far the ramp of a notch reaches to each side.
@@ -45,6 +48,8 @@ const QUIET: Duration = Duration::from_secs(12);
 const WATCH: u64 = 110;
 const LEAVES: Duration = Duration::from_millis(280);
 const SOON: Duration = Duration::from_millis(90);
+/// How long it takes at most until a new page has its size.
+const TURNS: Duration = Duration::from_millis(700);
 /// The pages it can always open on.
 pub const FIRST: [&str; 4] = ["Time", "Music", "Timer", "Shelf"];
 /// The parts it can hold while nothing is going on.
@@ -80,6 +85,8 @@ pub struct Isle {
     flash: Option<(Show, Instant)>,
     /// The pointer is on it.
     near: bool,
+    /// The pointer is on a pill beside it, or was a moment ago. Until that is over a hidden island stays there with its pills.
+    rides: bool,
     pub open: bool,
     /// The page it shows, the one that leaves and to which side, and how far that is.
     pub leaf: Leaf,
@@ -96,6 +103,8 @@ pub struct Isle {
     watched: bool,
     away: Option<Instant>,
     stays: Duration,
+    /// When the user went to another page, which may be a smaller one.
+    turned: Option<Instant>,
     /// What the window was told last about the pointer.
     touched: bool,
     /// Something is dragged anywhere, so it waits for that.
@@ -130,6 +139,9 @@ pub struct Isle {
     pub under: i32,
     /// Where it takes the pointer: the glass, and what else belongs to it at the edge.
     region: [[i32; 4]; 2],
+    /// The pills beside it, and how far what is drawn reaches from the middle because of them, in dp.
+    pub pills: Pills,
+    reach: f32,
     pub stale: bool,
     /// Only what lies behind its glass changed.
     pub dull: bool,
@@ -139,8 +151,8 @@ impl Isle {
     pub fn new(gpu: &Gpu, window: HWND, screen: Screen) -> Result<Isle> {
         let mut isle = Isle {
             window, target: None, layer: None, bars: Vec::new(), danced: None, screen, wide: Spring::far(60.0, (0.74, 330.0)), tall: Spring::far(SMALL_HIGH, (0.78, 360.0)), out: Spring::new(0.0, (0.72, 260.0)), fresh: Spring::new(0.0, CALM), wash: Spring::new(0.0, CALM),
-            show: Show::Gone, flash: None, near: false, open: false, leaf: Leaf::Home, gone: None, slide: Spring::new(1.0, (0.82, 300.0)), ears: Default::default(), stand: Stand::new(), said: (String::new(), Spring::new(1.0, (0.9, 260.0))), held: false, watched: false, away: None, stays: LEAVES, touched: false, drags: false, things: Vec::new(), roll: Spring::far(0.0, SWIFT), told: None, tiles: Vec::new(), grab: None, hauls: 0, thumbs: HashMap::new(), zones: Vec::new(), hover: None, press: None, pressed: Spring::new(1.0, POP), seek: Glider::new(0.0), slot: None, pulls: false, hold: None, pieces: HashMap::new(),
-            quiet: None, second: 0, known: [false; 2], under: 0, region: [[-1; 4]; 2], stale: true, dull: false,
+            show: Show::Gone, flash: None, near: false, rides: false, open: false, leaf: Leaf::Home, gone: None, slide: Spring::new(1.0, (0.82, 300.0)), ears: Default::default(), stand: Stand::new(), said: (String::new(), Spring::new(1.0, (0.9, 260.0))), held: false, watched: false, away: None, stays: LEAVES, turned: None, touched: false, drags: false, things: Vec::new(), roll: Spring::far(0.0, SWIFT), told: None, tiles: Vec::new(), grab: None, hauls: 0, thumbs: HashMap::new(), zones: Vec::new(), hover: None, press: None, pressed: Spring::new(1.0, POP), seek: Glider::new(0.0), slot: None, pulls: false, hold: None, pieces: HashMap::new(),
+            quiet: None, second: 0, known: [false; 2], under: 0, region: [[-1; 4]; 2], pills: Pills::default(), reach: WIDE / 2.0, stale: true, dull: false,
         };
         isle.attach(gpu)?;
         Ok(isle)
@@ -231,6 +243,7 @@ impl App {
         crate::KEEPS.store(self.st.isle.on && self.st.isle.shelf, std::sync::atomic::Ordering::Relaxed);
         self.isle.region = [[-1; 4]; 2];
         self.isle.stale = true;
+        self.pill_watch();
         if !self.st.isle.on { (self.isle.open, self.isle.flash) = (false, None); return }
         let (s, a) = (self.isle_scale(), self.isle.screen.area);
         let (w, h) = ((ROOM.0 * s) as i32, (ROOM.1 * s) as i32);
@@ -241,11 +254,11 @@ impl App {
     /// The part of the screen its glass can show, in pixels, while it is there and of glass.
     pub fn isle_place(&self) -> Option<RECT> {
         let i = &self.isle;
-        if !self.st.isle.on || self.st.isle.skin != 0 || i.out.goal == 0.0 && i.out.at < 0.02 { return None }
+        if !self.st.isle.on || self.st.isle.skin != 0 || i.out.goal == 0.0 && i.out.at < 0.02 && !i.pills.any() { return None }
         let (s, a) = (self.isle_scale(), i.screen.area);
-        let (w, h) = ((ROOM.0 * s) as i32, (if i.show == Show::Open { ROOM.1 } else { 120.0 } * s) as i32);
+        let (w, h) = ((i.reach * 2.0 * s) as i32, (if i.show == Show::Open { ROOM.1 } else { 120.0 } * s) as i32);
         let left = (a.left + a.right - w) / 2;
-        Some(RECT { left, top: a.top, right: left + w, bottom: a.top + h })
+        Some(RECT { left: left.max(a.left), top: a.top, right: (left + w).min(a.right), bottom: a.top + h })
     }
 
     fn isle_scale(&self) -> f32 { self.isle.screen.scale * self.st.isle.size }
@@ -287,7 +300,7 @@ impl App {
         if self.isle.drags { return Show::Drop }
         if let Some((what, until)) = self.isle.flash { if until > Instant::now() { return what } }
         if i.timer && left < 0 && day::now() - self.st.timer_end < 600_000 { return Show::Ring }
-        if i.shy && !self.isle.near { return Show::Gone }
+        if i.shy && !self.isle.near && !self.isle.rides { return Show::Gone }
         if self.isle_sings() || i.timer && left > 0 { return Show::Live }
         // Called back to the edge, something has to be there.
         if i.shy && i.idle == 0 { return Show::Empty }
@@ -300,16 +313,24 @@ impl App {
         let over = if kind == Mouse::Leave { None } else { hit(&self.isle.zones, x, y) };
         self.isle.touched = kind != Mouse::Leave;
         self.isle_watch();
+        let busy = self.isle.press.is_some() || self.isle.pulls || self.isle.hold.is_some() || self.isle.grab.is_some();
+        if !busy && self.pill_mouse(kind, x, y) {
+            // It is beside the island now, which goes on its own way.
+            (self.isle.touched, self.isle.rides) = (false, self.st.isle.shy);
+            if !self.isle.open { self.isle.near = false }
+            if self.isle.hover.take().is_some() { self.isle.stale = true }
+            return;
+        }
         match kind {
             Mouse::Move => {
                 if self.isle.pulls { let slot = self.isle.slot.unwrap_or_default(); let to = self.isle.seek.pull(slot, x); self.song_to(to); self.isle.stale = true; return }
                 if self.isle.hold.is_some() { return self.isle_carry(x, y) }
                 if let Some((which, a, b)) = self.isle.grab.filter(|_| !self.by_finger) { return if (x - a).hypot(y - b) > 5.0 { self.isle_give(which) } }
-                self.isle.away = None;
+                self.isle_back();
                 if !self.isle.near {
-                    (self.isle.near, self.isle.stale) = (true, true);
+                    (self.isle.near, self.isle.rides, self.isle.stale) = (true, false, true);
                     // Only passing over it on the way to a window opens nothing.
-                    if !self.st.isle.click && !self.isle_arranging() { self.after(170, act(|a| if a.isle.near && !a.isle_arranging() && !matches!(a.isle_shows(), Show::Gone | Show::Drop) { a.isle_open(true) })) }
+                    if !self.st.isle.click && !self.calm() && !self.isle_arranging() { self.after(170, act(|a| if a.isle.near && !a.isle_arranging() && !matches!(a.isle_shows(), Show::Gone | Show::Drop) { a.isle_open(true) })) }
                 }
                 if over != self.isle.hover { (self.isle.hover, self.isle.stale) = (over, true) }
             }
@@ -369,13 +390,14 @@ impl App {
 
     /// The mouse was taken away while something was held.
     pub fn isle_lost(&mut self) {
+        self.pill_lost();
         if self.isle.hold.is_some() { self.isle_lay() }
         if std::mem::take(&mut self.isle.pulls) { self.isle.seek.drop(); self.song_set() }
         self.isle.grab = None;
         if self.isle.press.take().is_some() { (self.isle.pressed.goal, self.isle.stale) = (1.0, true) }
     }
 
-    fn isle_open(&mut self, on: bool) {
+    pub fn isle_open(&mut self, on: bool) {
         if self.isle.open == on { self.isle.stale = true; return }
         (self.isle.open, self.isle.stale, self.isle.slot) = (on, true, None);
         // Small pictures are only kept while they can be seen.
@@ -403,6 +425,15 @@ impl App {
         let all = self.isle_leaves();
         let at = all.iter().position(|l| *l == self.isle.leaf).unwrap_or(0) as isize;
         self.isle_go(all[(at + by).rem_euclid(all.len() as isize) as usize], by as f32);
+        // A smaller page may leave the pointer outside. That is no wish to close it.
+        let stays = self.isle.stays.max(Duration::from_secs_f32(self.st.isle.stays));
+        (self.isle.turned, self.isle.stays, self.isle.away) = (Some(Instant::now()), stays, None);
+    }
+
+    /// The pointer is on it. If it came back after a change of pages, or never left, the short time counts again.
+    fn isle_back(&mut self) {
+        let away = self.isle.away.take().is_some();
+        if self.isle.turned.is_some_and(|t| away || t.elapsed() > TURNS) { (self.isle.turned, self.isle.stays) = (None, LEAVES) }
     }
 
     fn isle_go(&mut self, to: Leaf, side: f32) {
@@ -555,6 +586,9 @@ impl App {
     pub fn isle_frame(&mut self, seconds: f32) -> bool {
         let to = self.isle_shows();
         let (sings, heard, scale, arranging, games) = (self.isle_sings(), self.heard(), self.isle_scale(), self.isle_arranging(), self.games());
+        // The pills of a hidden island hide and come with it.
+        let hid = self.st.isle.shy && to == Show::Gone;
+        if self.isle.stale || hid != self.isle.pills.hid { let faces = if hid { Vec::new() } else { self.faces() }; (self.isle.pills.brief, self.isle.pills.hid) = (self.st.isle.brief, hid); self.isle.pills.take(faces, &self.gpu) }
         let leaves = self.isle_leaves();
         if self.isle.open && !leaves.contains(&self.isle.leaf) { self.isle_go(Leaf::Home, -1.0) }
         let forecast = self.st.place.as_ref().or(self.st.widgets.iter().find_map(|w| w.place.as_ref())).and_then(|p| self.weather.iter().find(|f| f.place == *p));
@@ -575,19 +609,26 @@ impl App {
         if !i.slide.moving() { i.gone = None }
         if i.show == Show::Open { moving |= tune.step(seconds) }
         for p in i.pieces.values_mut() { moving |= p.2.step(seconds) }
+        // The pills need more room between them where each has a ramp.
+        let gap = if st.isle.shape == 2 { 34.0 } else { 8.0 };
+        let most = (ROOM.0 / 2.0).min((i.screen.area.right - i.screen.area.left) as f32 / scale / 2.0) - 8.0;
+        let runs = i.pills.step(gpu, seconds, st.isle.on && !full, if to == Show::Gone { 0.0 } else { i.wide.goal / 2.0 }, most, gap) || i.pills.any() && moving;
+        let loose = std::mem::replace(&mut i.pills.loose, runs);
+        moving |= runs;
         let dull = std::mem::take(&mut i.dull) && i.show != Show::Gone;
-        if !moving && !i.stale && (!dull || i.layer.as_mut().is_none_or(|l| gpu.glaze(l, scene, None))) { return false }
+        if !moving && !loose && !i.stale && (!dull || i.layer.as_mut().is_none_or(|l| gpu.glaze(l, scene, None))) { return false }
         i.stale = false;
         let Some(layer) = &mut i.layer else { return false };
 
         // Behind the edge nothing is left of it. Only a thin line may call it back.
         if to == Show::Gone && i.out.at < 0.01 && !i.out.moving() {
             i.show = Show::Gone;
+        }
+        if i.show == Show::Gone && to == Show::Gone && !i.pills.any() {
             layer.clear();
             for b in &mut i.bars { b.clear() }
-            i.danced = None;
-            let line = if st.isle.on && (st.isle.shy || st.isle.shelf) && !full { let half = (90.0 * scale) as i32; let m = (ROOM.0 * scale / 2.0) as i32; [m - half, 0, m + half, if st.isle.shy { 2 } else { 1 }] } else { [0; 4] };
-            cut(i.window, &mut i.region, [line, [0; 4]]);
+            (i.danced, i.reach) = (None, WIDE / 2.0);
+            cut(i.window, &mut i.region, &mut i.pills.spots, [thread(st, full, scale), [0; 4]], Vec::new());
             return false;
         }
 
@@ -650,7 +691,7 @@ impl App {
         let lift = if shape == 0 { st.isle.lift } else { 0.0 };
         // It greets the pointer a little before it opens.
         let more = if i.near && i.show != Show::Open && !arranging { 1.05 } else { 1.0 };
-        (i.wide.goal, i.tall.goal) = ((w * more).min(ROOM.0 - if shape == 2 { 2.0 * RAMP + 8.0 } else { 20.0 }), (h * more).min(ROOM.1 - 40.0));
+        (i.wide.goal, i.tall.goal) = ((w * more).min(WIDE - if shape == 2 { 2.0 * RAMP + 8.0 } else { 20.0 }), (h * more).min(ROOM.1 - 40.0));
         i.wash.goal = (i.show == Show::Open && song.is_some() && i.leaf == Leaf::Music) as i32 as f32;
         moving |= i.wide.moving() | i.tall.moving() | i.wash.moving();
 
@@ -675,8 +716,17 @@ impl App {
         let (mut zones, mut slot, mut dance) = (Vec::new(), None, None);
         let mut tiles = Vec::new();
 
-        let corner = { let a = i.screen.area; (((a.left + a.right) as f32 - (ROOM.0 * scale).floor()) / 2.0, a.top as f32) };
-        let _ = gpu.paint(layer, (ROOM.0 * scale) as u32, (ROOM.1 * scale) as u32, corner, scale, scene, |p| {
+        // The pills beside it. Their places depend on how wide it is right now, so they ride along with its sides.
+        let high = SMALL_HIGH + (bh.clamp(30.0, SMALL_HIGH) - SMALL_HIGH) * half;
+        i.pills.place(ROOM.0 / 2.0, bw / 2.0, half, gap, lift, high, high + lift + 12.0);
+        // What is drawn grows with them in large steps, because each new size is a new surface.
+        if i.pills.any() { i.reach = i.reach.max((i.pills.reach((bw.max(i.wide.goal) / 2.0) * half, gap) / 80.0).ceil() * 80.0).min(ROOM.0 / 2.0) } else { i.reach = WIDE / 2.0 }
+        let from = ((ROOM.0 / 2.0 - i.reach) * scale).round() / scale;
+        let pill = |r: Rect, soft, dark| Body { r: if shape == 0 { r } else { rect(r.x, r.y - 60.0, r.w, r.h + 60.0) }, round: (r.h / 2.0).min(17.0) * if shape == 0 { 1.0 } else { 0.8 }, soft, dark };
+
+        let corner = { let a = i.screen.area; (((a.left + a.right) as f32 - (ROOM.0 * scale).floor()) / 2.0 + from * scale, a.top as f32) };
+        layer.put(from * scale, 0.0);
+        let _ = gpu.paint(layer, (i.reach * 2.0 * scale) as u32, (ROOM.1 * scale) as u32, corner, scale, scene, |p| p.shifted(-from, 0.0, |p| {
             // Out of the edge it comes as a drop that lets go.
             let soft = if skin == 0 && st.look.glass == Glass::Liquid { 0.0 } else { 1.0 };
             let dark = if skin == 0 { 0.32 } else { 0.0 };
@@ -691,8 +741,38 @@ impl App {
             let tint = match skin { 1 => Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }, 2 => alpha(accent, 0.86), _ => NONE };
             if skin == 1 { (p.kind, p.line) = (Some(Glass::Frosted), 0.0) }
             p.wash = tune.over(i.wash.at.clamp(0.0, 1.0) * match skin { 0 => player::strength(st.look.glass), 1 => 0.4, _ => 0.0 });
-            p.melted(mine, (melt > 1.0).then_some((edge, melt)), tint);
+            // While nothing holds on to the edge, it and the pills are a row in which each melts into the next one.
+            let row = shape != 2 && out >= 0.98;
+            if out > 0.001 && !(row && i.pills.any()) { p.melted(mine, (melt > 1.0).then_some((edge, melt)), tint) }
+            let wash = p.wash.take();
+            if row && i.pills.any() {
+                // Two that touch are drawn as one, from the middle of the first to the middle of the second. So nothing is drawn twice.
+                for side in [-1.0, 1.0] {
+                    let all: Vec<(Body, f32)> = std::iter::once((mine, 0.0)).chain(i.pills.beside(side).map(|l| (pill(l.area, soft, dark), l.melt))).collect();
+                    let cut = |b: &Body| (b.r.middle().0 * scale).round() / scale;
+                    for (k, (body, _)) in all.iter().enumerate() {
+                        let next = all.get(k + 1);
+                        let (a, b) = (cut(body), next.map_or(ROOM.0 / 2.0 + side * ROOM.0, |n| cut(&n.0)));
+                        p.wash = if k == 0 { wash.clone() } else { None };
+                        p.clipped(rect(a.min(b), -100.0, (a - b).abs(), ROOM.1 + 200.0), |p| {
+                            let melts = next.filter(|n| n.1 > 1.0);
+                            p.melted(*body, melts.map(|n| (n.0, n.1)), tint);
+                            p.wash = None;
+                            if let Some(n) = next.filter(|_| melts.is_none()) { p.melted(n.0, None, tint) }
+                        });
+                    }
+                }
+            } else {
+                for l in i.pills.list.iter().filter(|l| l.out.at > 0.001) {
+                    let (mine, x) = (pill(l.area, soft, dark), l.area.middle().0);
+                    // Straight out of the edge, as the island itself.
+                    let edge = if shape == 2 { Some((edge, RAMP * 0.62 * (l.area.bottom() / SMALL_HIGH).clamp(0.0, 1.0))) } else if shape == 0 { Some((Body { r: rect(x - 46.0, -60.0, 92.0, 58.0), round: 29.0, soft, dark: 0.3 }, holds(l.out.at) * (1.0 - half))) } else { None };
+                    p.melted(mine, edge.filter(|e| e.1 > 1.0), tint);
+                }
+            }
             (p.kind, p.line, p.wash, p.bright) = (None, 1.0, None, false);
+            p.ink = ink;
+            i.pills.write(p, accent);
             p.ink = ink;
             p.fade = seen;
             let mut ui = Ui { p, zones: Vec::new(), hover, press, focus: None, accent };
@@ -855,8 +935,14 @@ impl App {
                 }
                 zones = std::mem::take(&mut ui.zones);
             });
-        });
+        }));
         i.pieces.retain(|k, _| parts.iter().any(|p| p.0 == *k));
+        crate::say::tell(Who::Isle, 0, corner, scale, || {
+            // The first one is the island itself, below everything that is on it.
+            let open = i.open;
+            let mine = zones.iter().enumerate().skip(open as usize).filter(|(_, z)| z.area.bottom() > 1.0).map(|(n, z)| Spot { area: z.area.moved(-from, 0.0), zone: Some(n), is: (!open && n == 0).then(|| (Says::Button, "Island".into(), false)) });
+            mine.chain(i.pills.named().into_iter().map(|(area, is)| Spot { area: area.moved(-from, 0.0), zone: None, is })).collect()
+        });
         (i.zones, i.slot, i.tiles) = (zones, slot, tiles);
 
         // The bars dance only where they can be seen.
@@ -881,9 +967,26 @@ impl App {
         let glass = if i.hold.is_some() { [0, 0, px(ROOM.0), px(ROOM.1)] } else { [n.x as i32, n.y.max(0.0) as i32, n.right().ceil() as i32, n.bottom().max(0.0).ceil() as i32 + if out < 0.98 { 24 } else { 0 }] };
         let call = if st.isle.shy { 90.0 } else { 0.0 };
         let more = if shape == 2 { let reach = (bw / 2.0 + RAMP).max(call); [px(ROOM.0 / 2.0 - reach), 0, px(ROOM.0 / 2.0 + reach) + 1, px(RAMP)] }
-            // The pointer that called it rests at the edge, above the glass. That is still on it, or it would go and come forever.
-            else if st.isle.shy { [px(ROOM.0 / 2.0 - 90.0), 0, px(ROOM.0 / 2.0 + 90.0), glass[1] + 4] } else { [0; 4] };
-        cut(i.window, &mut i.region, [glass, more]);
+            // The pointer that called it rests at the edge, above the glass. That is still on it, or it would go and come forever. So
+            // this reaches as far as the glass does, which can be much wider than the line that calls it.
+            else if st.isle.shy { [glass[0].min(px(ROOM.0 / 2.0 - 90.0)), 0, glass[2].max(px(ROOM.0 / 2.0 + 90.0)), glass[1] + 4] } else { [0; 4] };
+        // Behind the edge nothing of the island itself is left, only the pills.
+        let mine = if to == Show::Gone && out < 0.01 { [thread(st, full, scale), [0; 4]] } else { [glass, more] };
+        let ramp = RAMP * 0.62;
+        let mut spots: Vec<[i32; 4]> = i.pills.list.iter().filter(|l| l.out.at > 0.001 && l.area.bottom() > 0.0).flat_map(|l| {
+            let mut a = l.area;
+            // A neck to the one before belongs to it.
+            if l.melt > 1.0 && l.far > 0.0 { a = rect(if l.side > 0.0 { a.x - l.far } else { a.x }, a.y, a.w + l.far, a.h) }
+            if shape != 0 { a = rect(a.x, a.y.min(0.0), a.w, a.bottom() - a.y.min(0.0)) }
+            let sides = (shape == 2).then(|| rect(a.x - ramp, a.y, a.w + 2.0 * ramp, a.h.min(ramp)));
+            [a.inset(-2.0)].into_iter().chain(sides).map(|r| { let r = r.times(scale); [r.x as i32, r.y.max(0.0) as i32, r.right().ceil() as i32, r.bottom().ceil().max(0.0) as i32] })
+        }).collect();
+        if i.pills.loose && !spots.is_empty() {
+            let (l, r, low) = spots.iter().fold((i32::MAX, 0, 0), |a, s| (a.0.min(s[0]), a.1.max(s[2]), a.2.max(s[3])));
+            let more = (60.0 * scale) as i32;
+            spots.push([(l - more).max(0), 0, r + more, low + (6.0 * scale) as i32]);
+        }
+        cut(i.window, &mut i.region, &mut i.pills.spots, mine, spots);
         moving
     }
 
@@ -898,7 +1001,20 @@ impl App {
     fn isle_look_out(&mut self) {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
         self.isle.watched = false;
-        if !self.isle.near && !self.isle.open { self.isle.away = None; return }
+        if self.isle.pills.near.is_some() && pretended().is_empty() && self.finger.is_none() && self.rests != Some(Who::Isle) {
+            let (mut at, a, s) = (Default::default(), self.isle.screen.area, self.isle_scale());
+            unsafe { let _ = GetCursorPos(&mut at); }
+            let (x, y) = (at.x - (a.left + a.right - (ROOM.0 * s) as i32) / 2, at.y - a.top);
+            if !self.isle.pills.spots.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]) { self.pill_mouse(Mouse::Leave, 0.0, 0.0); }
+        }
+        if !self.isle.near && !self.isle.open {
+            if self.isle.pills.near.is_some() { self.isle.away = None; return self.isle_watch() }
+            // From a pill the way to the island leads over a gap.
+            if self.isle.rides && self.isle.away.get_or_insert_with(Instant::now).elapsed() < SOON { return self.isle_watch() }
+            if std::mem::take(&mut self.isle.rides) { self.isle.stale = true }
+            self.isle.away = None;
+            return;
+        }
         // Someone may still pull something there. Without a button that is over, whatever was said about it.
         let pressed = if pretended().is_empty() { [VK_LBUTTON, VK_RBUTTON].iter().any(|k| unsafe { GetAsyncKeyState(k.0 as i32) } < 0) } else { self.isle.press.is_some() || self.isle.held };
         if !pressed {
@@ -914,11 +1030,12 @@ impl App {
         } else { self.isle.touched };
         // A finger leaves no pointer behind.
         let on = on || self.finger.is_some() || self.rests == Some(Who::Isle);
-        if on || pressed { self.isle.away = None } else {
+        if on || pressed { self.isle_back() } else {
             let since = *self.isle.away.get_or_insert_with(Instant::now);
             // What was laid on it, or was called there by hand, is left a moment longer.
             if since.elapsed() >= if self.isle.open { self.isle.stays } else { SOON } {
-                (self.isle.near, self.isle.away, self.isle.stays) = (false, None, LEAVES);
+                (self.isle.near, self.isle.away, self.isle.stays, self.isle.turned) = (false, None, LEAVES, None);
+                if self.isle.rides { self.isle_watch() }
                 return self.isle_open(false);
             }
         }
@@ -1044,13 +1161,24 @@ fn face(ui: &mut Ui, card: Rect, thing: &Thing, thumb: Option<&ID2D1Bitmap1>, to
     if let Some((sign, path)) = opens { small(2, sign, bare, act(move |_| crate::index::open(&path))) }
 }
 
-fn cut(window: HWND, now: &mut [[i32; 4]; 2], to: [[i32; 4]; 2]) {
-    if *now == to { return }
-    *now = to;
+/// What is left of a hidden island at the edge, so that it can be called and things can be dragged there.
+fn thread(st: &crate::store::State, full: bool, scale: f32) -> [i32; 4] {
+    if !st.isle.on || !(st.isle.shy || st.isle.shelf) || full { return [0; 4] }
+    let (half, m) = ((90.0 * scale) as i32, (ROOM.0 * scale / 2.0) as i32);
+    [m - half, 0, m + half, if st.isle.shy { 2 } else { 1 }]
+}
+
+/// Takes the pointer only in these places.
+fn cut(window: HWND, now: &mut [[i32; 4]; 2], spots: &mut Vec<[i32; 4]>, to: [[i32; 4]; 2], new: Vec<[i32; 4]>) {
+    if *now == to && *spots == new { return }
+    (*now, *spots) = (to, new);
     unsafe {
-        let [a, b] = to.map(|r| CreateRectRgn(r[0], r[1], r[2], r[3]));
-        CombineRgn(a, a, b, RGN_OR);
-        let _ = DeleteObject(b);
+        let a = CreateRectRgn(0, 0, 0, 0);
+        for r in to.iter().chain(spots.iter()) {
+            let b = CreateRectRgn(r[0], r[1], r[2], r[3]);
+            CombineRgn(a, a, b, RGN_OR);
+            let _ = DeleteObject(b);
+        }
         SetWindowRgn(window, a, false);
     }
 }

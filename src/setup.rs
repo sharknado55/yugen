@@ -464,7 +464,7 @@ impl Setup {
 fn stage(gpu: &Gpu, w: u32, h: u32) -> Result<(Canvas, Glow)> { Ok((gpu.canvas(w, h)?, gpu.glow(glow::of("afterglow:ribbon").unwrap_or(0), RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 })?)) }
 
 /// Shows the window until it is closed. [removes] when Yugen should go.
-pub fn run(removes: bool) -> Result<()> {
+pub fn run(removes: bool, trouble: Option<String>) -> Result<()> {
     unsafe {
         let _one = CreateMutexW(None, true, w!("Local\\YugenSetup"))?;
         if pretended().is_empty() && GetLastError() == ERROR_ALREADY_EXISTS {
@@ -506,7 +506,7 @@ pub fn run(removes: bool) -> Result<()> {
         s.frame.jump(rect(W / 2.0 - 32.0, H / 2.0 - 32.0, 64.0, 64.0));
         s.frame.go(rect(0.0, 0.0, W, H));
         s.card.jump(rect(W / 2.0 - 40.0, H / 2.0 - 40.0, 80.0, 80.0));
-        s.turn(Phase::Ask);
+        match trouble { Some(why) => { s.why = why; s.turn(Phase::Failed) } None => s.turn(Phase::Ask) }
         s.draw()?;
         s.gpu.commit();
         let _ = ShowWindow(window, if pretended().is_empty() { SW_SHOW } else { SW_SHOWNOACTIVATE });

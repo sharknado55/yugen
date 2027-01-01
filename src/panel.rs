@@ -2,6 +2,7 @@
 
 use crate::drop::{Drop, Stage};
 use crate::field::Field;
+use crate::find::Hit;
 use crate::geo::{rect, Rect};
 use crate::gpu::*;
 use crate::land::{self, Do};
@@ -9,11 +10,12 @@ use crate::desk::Load;
 use crate::lyrics::Stand;
 use crate::wheel::{self, Reel, Wheel};
 use crate::motion::*;
+use crate::say::{Kind as Says, Spot, What};
 use crate::signs;
 use crate::slider::{self, Glider, Track};
 use crate::start::Chosen;
 use crate::behind::seen;
-use crate::store::{whole_day, Edge, Glass, Icons, Kind, Look, Part, Place, Task, Widget, ENGINES};
+use crate::store::{whole_day, Edge, Glass, Icons, Kind, Layout, Look, Part, Place, Task, Widget, ENGINES};
 use crate::ui::{act, hit, Act, Ui, Zone};
 use crate::status::{self, Ask, Net};
 use crate::{aside, day, hidden, send, index, mixer, more, sets, tasks, weather, App, Mail, Mouse, Who};
@@ -42,6 +44,8 @@ pub enum Page {
     Task(Option<usize>),
     /// The weather's place, for a widget or, with 0, for the bar.
     City(u32),
+    /// The address of the calendar whose appointments are shown.
+    Agenda,
     /// What is written in a note.
     Note(u32),
     /// The steps of a routine.
@@ -64,9 +68,13 @@ pub enum Page {
     Tiles,
     /// What the dynamic island shows, and how.
     Isle,
+    /// How windows share the screen.
+    Windows,
     Setups,
     /// A name for the setup that is saved.
     Keep,
+    /// A name for the scene that is saved.
+    Scene,
     /// The ways to switch off, above the bar.
     Power,
     /// Sound, brightness, network and battery, above the bar.
@@ -77,6 +85,8 @@ pub enum Page {
     Music,
     /// The app in the bar that was clicked with the right button.
     App,
+    /// Something the search found.
+    Hit,
     /// An app or a folder in the Start menu.
     Start,
     /// A place for the icons that Explorer hides.
@@ -86,8 +96,8 @@ pub enum Page {
 /// The steps of the welcome, and the one that asks for a city.
 /// Half of the player, from where it is opened to its middle.
 pub const PLAYER: f32 = 196.0;
-const STEPS: u8 = 7;
-const CITY: u8 = 5;
+const STEPS: u8 = 8;
+const CITY: u8 = 6;
 
 enum Item {
     Title(String),
@@ -105,6 +115,14 @@ enum Item {
     /// A choice between things that are easier to recognize than to read about.
     Looks { name: &'static str, kind: Kinds, names: Vec<&'static str>, chosen: usize, go: Vec<Act> },
     Player,
+    /// Two small desktops: on one the windows are placed by hand, on the other by themselves.
+    Ways,
+    /// The layouts there are for the second one.
+    Layouts,
+    /// The ways in which one wallpaper becomes another one.
+    Inks,
+    /// What lies between two of these unfolds and folds up again.
+    Fold,
     /// A thin line between the parts of a menu.
     Line,
     /// Room for something that is not drawn here.
@@ -150,15 +168,17 @@ enum Item {
 enum Kinds { Glass, Icons, Cell, Skin, Shape }
 
 /// The pages in the list at the side of the settings.
-const SHELF: [(Page, &str, &str); 8] = [
+pub const SHELF: [(Page, &str, &str); 9] = [
     (Page::Settings, signs::SETTINGS, "General"), (Page::Look, signs::PALETTE, "Look"), (Page::Walls, signs::WALLPAPER, "Wallpaper"), (Page::Setups, signs::SETUP, "Setups"),
-    (Page::Widgets, signs::WIDGET, "Widgets"), (Page::Bar, signs::TUNE, "Bar"), (Page::Tiles, signs::DRAWER, "Start menu"), (Page::Isle, signs::ISLAND, "Dynamic island"),
+    (Page::Widgets, signs::WIDGET, "Widgets"), (Page::Bar, signs::TUNE, "Bar"), (Page::Tiles, signs::DRAWER, "Start menu"), (Page::Isle, signs::ISLAND, "Dynamic island"), (Page::Windows, signs::LAYOUT, "Windows"),
 ];
 
 /// Other words for what can be set.
-const ALSO: [(&str, &str); 14] = [
+const ALSO: [(&str, &str); 23] = [
     ("taskbar", "bar"), ("film", "video"), ("live", "video"), ("theme", "glass"), ("style", "glass"), ("transparent", "glass"), ("animation", "speed"), ("dark", "darkness"),
     ("shortcut", "keys"), ("hotkey", "keys"), ("autostart", "start with windows"), ("startup", "start with windows"), ("background", "wallpaper"), ("bug", "problem"),
+    ("tiling", "layout"), ("tiled", "layout"), ("hyprland", "layout"), ("corners", "rounded"), ("border", "light around"), ("task view", "overview"), ("workspace", "scene"),
+    ("transition", "flow in"), ("ink", "flow in"),
 ];
 
 /// Whether a page belongs to the settings, which keep their size from page to page.
@@ -232,11 +252,11 @@ pub struct Panel {
     /// The same for the page that opens next, and whether that takes the place of this one.
     pub next: Option<(Edge, f32, Rect)>,
     stays: bool,
-    zones: Vec<Zone>,
+    pub zones: Vec<Zone>,
     /// Which zones are fields.
-    slots: Vec<(usize, usize, Rect)>,
+    pub slots: Vec<(usize, usize, Rect)>,
     /// Which zones are sliders, and the one that is held.
-    slides: Vec<(usize, usize, Rect, Slide)>,
+    pub slides: Vec<(usize, usize, Rect, Slide)>,
     /// Icons of the programs in the mixer.
     faces: HashMap<String, Option<ID2D1Bitmap1>>,
     /// The one that is held, by its place on the page.
@@ -265,7 +285,7 @@ pub struct Panel {
     hover: Option<usize>,
     press: Option<usize>,
     pressed: Spring,
-    focus: Option<usize>,
+    pub focus: Option<usize>,
     flows: HashMap<usize, Flow>,
     /// How much of the drop of a choice is there. None is, while what is set is not one of its names.
     drops: HashMap<usize, Spring>,
@@ -273,8 +293,8 @@ pub struct Panel {
     /// Where the pointer is, in dp.
     mouse: (f32, f32),
     tall: f32,
-    fields: Vec<Field>,
-    slot: Option<usize>,
+    pub fields: Vec<Field>,
+    pub slot: Option<usize>,
     draft: Task,
     cities: Vec<Place>,
     turn: u32,
@@ -282,11 +302,17 @@ pub struct Panel {
     /// The words of the song beside the player.
     pub stand: Stand,
     recording: bool,
+    /// Which keys of the layouts are asked for.
+    binding: Option<usize>,
     /// Where the drop in the list at the side is.
     shelf: Flow,
     /// A new page pours out of this place, since so many seconds. The one before runs back into the list meanwhile.
     from: (f32, f32),
     came: f32,
+    /// How far everything about tiling is unfolded.
+    fold: Spring,
+    /// The next beat of the small desktops is planned already.
+    beats: bool,
     old: Option<Layer>,
     away: Spring,
     was: String,
@@ -301,7 +327,7 @@ impl Panel {
         let mut panel = Panel {
             window, tray: None, fresh: None, target: None, glass: None, layer: None, drop: Drop::new(), home: Rect::default(), from_bar: false, of: Who::Bar, source: None, show: Spring::new(0.0, CALM), stage: Stage::default(), page: None, up: Spring::new(0.0, (0.84, 520.0)), area: Rect::default(), scale: 1.0, leans: None, next: None, stays: false, anchor: (0, 0, false), zones: Vec::new(), slots: Vec::new(), slides: Vec::new(), faces: HashMap::new(), slide: None, gliders: HashMap::new(), tiles: Vec::new(), grabbed: (0.0, 0.0), wheels: HashMap::new(), turns: Vec::new(), turned: None, spins: false, rolled: 0.0, round: 0.5, clear: false, paper: String::new(), names: Vec::new(),
             hover: None, press: None, pressed: Spring::new(1.0, POP), focus: None, flows: HashMap::new(), drops: HashMap::new(), scroll: Spring::far(0.0, SWIFT), mouse: (-1.0, -1.0), tall: 0.0, fields: Vec::new(), slot: None, draft: Task::default(),
-            cities: Vec::new(), turn: 0, said: String::new(), stand: Stand::new(), recording: false, shelf: Flow::new(0.0), from: (0.0, 0.0), came: 9.0, old: None, away: Spring::new(0.0, (1.0, 700.0)), was: String::new(), fixed: 0, blink: (true, Instant::now()), stale: false,
+            cities: Vec::new(), turn: 0, said: String::new(), stand: Stand::new(), recording: false, binding: None, shelf: Flow::new(0.0), from: (0.0, 0.0), came: 9.0, fold: Spring::new(0.0, (0.82, 210.0)), beats: false, old: None, away: Spring::new(0.0, (1.0, 700.0)), was: String::new(), fixed: 0, blink: (true, Instant::now()), stale: false,
         };
         panel.attach(gpu)?;
         Ok(panel)
@@ -373,7 +399,7 @@ impl Panel {
 
 /// The name of a shortcut, such as Alt + Space.
 pub fn keys((mods, key): (u32, u32)) -> String {
-    let mut parts: Vec<String> = [(2, "Ctrl"), (1, "Alt"), (4, "Shift"), (8, "Win")].iter().filter(|m| mods & m.0 != 0).map(|m| m.1.into()).collect();
+    let mut parts: Vec<String> = [(8, "Win"), (2, "Ctrl"), (1, "Alt"), (4, "Shift")].iter().filter(|m| mods & m.0 != 0).map(|m| m.1.into()).collect();
     parts.push(match key {
         0x20 => "Space".into(),
         0x70..=0x87 => format!("F{}", key - 0x6F),
@@ -385,6 +411,13 @@ pub fn keys((mods, key): (u32, u32)) -> String {
         }
     });
     parts.join(" + ")
+}
+
+/// The same for the keys of the layouts, where one may stand for all arrows or there may be none.
+fn bound((mods, key): (u32, u32)) -> String {
+    if key == 0 { return "None".into() }
+    let all = keys((mods, key));
+    if key == 0x25 { format!("{} + Arrows", all.rsplit_once(" + ").map_or("", |a| a.0)) } else { all }
 }
 
 /// Whether Yugen starts with Windows, and changing that. Windows keeps such programs in a list of its own.
@@ -424,7 +457,7 @@ fn report() -> String {
 }
 
 /// Which Windows this is.
-fn build() -> String {
+pub fn build() -> String {
     let (mut text, mut size) = ([0u16; 16], 32);
     unsafe {
         let _ = RegGetValueW(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr() as *mut _), Some(&mut size));
@@ -436,7 +469,7 @@ fn build() -> String {
 /// How wide the hidden icons are when some of them are shown by their names.
 pub const NAMES: f32 = 230.0;
 
-fn menu(page: Page) -> bool { matches!(page, Page::Menu(_) | Page::Land | Page::Add | Page::App | Page::Quick | Page::Hidden | Page::Start | Page::Power | Page::Music | Page::Mixer) }
+fn menu(page: Page) -> bool { matches!(page, Page::Menu(_) | Page::Land | Page::Add | Page::App | Page::Quick | Page::Hidden | Page::Start | Page::Hit | Page::Power | Page::Music | Page::Mixer) }
 
 /// Whether a page has names for its fields that are written down at once.
 fn live(page: Page) -> bool { matches!(page, Page::Note(_) | Page::Widget(_) | Page::Routine(_)) }
@@ -491,13 +524,15 @@ impl App {
         let old = if turns { self.items().into_iter().next().map_or(String::new(), |i| match i { Item::Title(t) | Item::Back(t, _) => t, _ => String::new() }) } else { String::new() };
         let p = &mut self.panel;
         (p.tray, p.fresh) = (None, None);
+        if p.page.is_none() { p.fold.jump(self.st.order.tiled() as u8 as f32) }
         p.page = Some(page);
         let leans = p.next.take().or(p.leans.filter(|_| p.stays));
         p.stays = false;
         if !going { (p.anchor, p.leans) = (anchor, leans) }
         (p.slide, p.turned) = (None, None);
         p.wheels.clear();
-        (p.hover, p.press, p.focus, p.slot, p.recording) = (None, None, None, None, false);
+        (p.hover, p.press, p.focus, p.slot, p.recording, p.binding) = (None, None, None, None, false, None);
+        crate::hotkeys::record(false);
         p.scroll.jump(0.0);
         p.flows.clear();
         p.drops.clear();
@@ -516,6 +551,10 @@ impl App {
                 p.fields = vec![Field::default()];
                 p.slot = Some(0);
             }
+            Page::Agenda => {
+                p.fields = vec![Field::default()];
+                if self.st.agenda.link.is_empty() { p.slot = Some(0) }
+            }
             Page::Note(id) => {
                 p.fields = vec![Field::long(self.st.widget(id).map_or("", |w| &w.text))];
                 p.slot = Some(0);
@@ -533,6 +572,11 @@ impl App {
             Page::Keep => {
                 p.fields = vec![Field::new(&self.st.setup)];
                 p.slot = Some(0);
+            }
+            Page::Scene => {
+                p.fields = vec![Field::default()];
+                p.slot = Some(0);
+                index::apps();
             }
             Page::Font => p.names = self.gpu.installed(),
             _ => {}
@@ -599,11 +643,13 @@ impl App {
 
     pub fn close_panel(&mut self) {
         if self.panel.recording { self.record(false) }
+        self.ask_bind(None);
         if matches!(self.panel.page, Some(Page::Hello(_))) { self.st.welcomed = true }
         if self.panel.page == Some(Page::Hidden) { hidden::show(None) }
         let p = &mut self.panel;
         (p.up.goal, p.show.goal, p.slot) = (0.0, 0.0, None);
         if p.page == Some(Page::Start) && self.start.open { crate::come(self.start.window) }
+        if p.page == Some(Page::Hit) && self.find.open { crate::come(self.find.window) }
         let p = &mut self.panel;
         p.drop.go(p.home);
     }
@@ -614,6 +660,28 @@ impl App {
         if self.panel.page.is_none() || self.panel.up.goal == 0.0 || matches!(self.panel.page, Some(Page::Hello(_))) { return }
         if let Some(Page::Task(_)) = self.panel.page { self.keep_task() }
         self.close_panel();
+    }
+
+    /// Asks for new keys for one of store::BINDS, or stops asking.
+    fn ask_bind(&mut self, what: Option<usize>) {
+        (self.panel.binding, self.panel.stale) = (what, true);
+        crate::hotkeys::record(what.is_some());
+    }
+
+    /// These were pressed while keys were asked for.
+    pub fn bound(&mut self, mods: u32, key: u32) {
+        let Some(i) = self.panel.binding else { return };
+        // The ones with the arrows only differ in what is held with them.
+        let (key, arrows) = (if (0x25..=0x28).contains(&key) { 0x25 } else { key }, crate::store::BINDS[i].1.1 == 0x25);
+        match key {
+            0x1B => return self.ask_bind(None),
+            0x08 | 0x2E if mods == 0 => self.st.order.rebind(i, (0, 0)),
+            // A letter alone would take that letter away from every other program.
+            _ if mods & !4 == 0 && !(0x70..=0x87).contains(&key) || arrows != (key == 0x25) => return,
+            _ => self.st.order.rebind(i, (mods, key)),
+        }
+        self.ask_bind(None);
+        self.hear_keys();
     }
 
     fn record(&mut self, on: bool) {
@@ -648,6 +716,20 @@ impl App {
         self.panel.said = "Looking".into();
         let turn = self.panel.turn;
         aside(move || { let found = weather::places(&name); send(Mail::Cities(turn, found)) });
+    }
+
+    /// What can be done with something that was found, besides the usual.
+    fn deeds(&self, hit: &Hit, all: &mut Vec<Item>) {
+        let Some(path) = hit.path().map(String::from) else { return };
+        // Apps from the Store have no program of their own that could be found or started in another way.
+        let file = match hit { Hit::App(a) => if std::path::Path::new(&a.exe).is_file() { a.exe.clone() } else { String::new() }, _ => path.clone() };
+        let row = |sign, name: &str, more: &str, go| Item::Row { sign, name: name.into(), more: more.into(), go };
+        let leaves = |go: Box<dyn Fn()>| act(move |a| { a.close_panel(); a.close_find(); a.close_start(); go() });
+        let open = self.bar.runs(&path);
+        let hit = hit.clone();
+        all.push(row(signs::PLUS, if open { "New window" } else { "Open" }, "", act(move |a| { a.close_panel(); a.close_find(); a.close_start(); a.follow(hit.clone()) })));
+        if index::starts(&file) { let file = file.clone(); all.push(row(signs::SHIELD, "Run as administrator", "", leaves(Box::new(move || index::elevated(&file))))) }
+        if !file.is_empty() { all.push(row(signs::FOLDER, "Open file location", "", leaves(Box::new(move || index::place(&file))))) }
     }
 
     /// The place chosen in the welcome counts everywhere that has none yet.
@@ -786,7 +868,7 @@ impl App {
                     0 => {
                         all.push(Item::Title("Welcome to Yugen".into()));
                         all.push(Item::Say("A calm desktop in glass: widgets behind your windows, a quick search, a bar, a Start menu and a dynamic island.".into()));
-                        all.push(Item::Say("Six short steps set it up. You see each choice at once, and everything can be changed later in Settings.".into()));
+                        all.push(Item::Say("Seven short steps set it up. You see each choice at once, and everything can be changed later in Settings.".into()));
                         if self.st.bar.on { all.push(Item::Note("The bar of Yugen stands in for the taskbar, which comes back when Yugen quits. You can turn that off in the step about the bar.".into())) }
                     }
                     1 => {
@@ -818,6 +900,16 @@ impl App {
                         all.push(Item::Note("The taskbar of Windows is only hidden. It comes back when Yugen quits.".into()));
                     }
                     4 => {
+                        all.push(Item::Title("Your windows".into()));
+                        all.push(Item::Ways);
+                        if !self.folded() {
+                            all.push(Item::Fold);
+                            all.push(Item::Layouts);
+                            all.push(Item::Fold);
+                        }
+                        if self.st.order.bind(1) != (0, 0) { all.push(Item::Note(format!("{} goes from one to the other.", bound(self.st.order.bind(1))))) }
+                    }
+                    5 => {
                         let i = &self.st.isle;
                         all.push(Item::Title("Dynamic island".into()));
                         all.push(Item::Switch { name: "Show it at the top of the screen", on: i.on, go: act(|a| a.st.isle.on = !a.st.isle.on) });
@@ -868,6 +960,11 @@ impl App {
                 all.push(Item::Switch { name: "Game mode", on: self.games(), go: act(|a| a.game_mode()) });
                 all.push(Item::Switch { name: "Turn it on while you play", on: self.st.game_auto, go: act(|a| a.st.game_auto = !a.st.game_auto) });
                 all.push(Item::Note("The live wallpaper, the windows behind the glass and the moving bars stand still, which leaves more of the computer to the game.".into()));
+                all.push(Item::Group(signs::CURSOR, "AI agents"));
+                all.push(Item::Switch { name: "Hold still while one works", on: self.st.agents.calm, go: act(|a| { a.st.agents.calm = !a.st.agents.calm; if !a.st.agents.calm && a.calm() { a.calm_hand(false) } }) });
+                all.push(Item::Switch { name: "Let programs give Yugen commands", on: self.st.agents.orders, go: act(|a| a.st.agents.orders = !a.st.agents.orders) });
+                all.push(Item::Note("When an app clicks for you, nothing moves or opens by itself. Commands come from yugen.exe --do, and --list shows them.".into()));
+                all.extend(self.fresh_items());
                 all.push(Item::Group(signs::BELL, "Help"));
                 all.push(row(signs::AGAIN, "Take the tour again", "", act(|a| { a.tried = [false; 2]; a.open(Page::Hello(0)) })));
                 all.push(row(signs::FLAG, "Report a problem", "Opens GitHub", act(|a| { a.close_panel(); index::open(&report()) })));
@@ -940,23 +1037,32 @@ impl App {
                 all.push(Item::Pictures(self.panel.names.iter().map(|n| { let name = n.clone(); (format!("wall:{n}"), n.clone(), act(move |a| { a.use_wall(&name); a.panel.paper = format!("wall:{name}"); a.panel.names = a.walls(); a.panel.stale = true })) }).collect()));
                 all.push(row(signs::PHOTO, "Your own picture", "", act(|_| sets::choose(sets::For::Wall))));
                 all.push(Item::Note("A click changes the wallpaper of Windows. The one you had stays here as Yours.".into()));
+                let i = self.st.ink.clone();
+                all.push(Item::Group(signs::DROP, "When it changes"));
+                all.push(Item::Switch { name: "Let it flow in from where you click", on: i.on, go: act(|a| { a.st.ink.on = !a.st.ink.on; a.panel.stale = true }) });
+                if i.on {
+                    all.push(Item::Switch { name: "Shuffle", on: i.shuffle, go: act(|a| { a.st.ink.shuffle = !a.st.ink.shuffle; a.panel.stale = true }) });
+                    all.push(Item::Inks);
+                    let (from, to) = crate::ink::TIMES;
+                    all.push(Item::Range { name: "How long it takes", value: (i.time - from) / (to - from), text: format!("{:.1} s", i.time), hue: false, set: set(move |a, x| a.st.ink.time = ((from + (to - from) * x) * 10.0).round() / 10.0) });
+                }
                 let rests = |a: &App| Item::Switch { name: "Pause it while a window is maximized", on: a.st.film_rests, go: act(|a| a.st.film_rests = !a.st.film_rests) };
                 let saves = |a: &App| Item::Switch { name: "Pause it on battery", on: a.st.film_saves, go: act(|a| a.st.film_saves = !a.st.film_saves) };
                 all.push(Item::Group(signs::DROP, "Afterglow"));
-                all.push(Item::Pictures(crate::glow::SCENES.iter().map(|(id, name, _)| (format!("glow:{id}"), name.to_string(), act(move |a| { a.moving.said.clear(); a.st.film = format!("{}{id}", crate::glow::MARK); a.paper_now(); a.panel.stale = true }))).collect()));
+                all.push(Item::Pictures(crate::glow::SCENES.iter().map(|(id, name, _)| (format!("glow:{id}"), name.to_string(), act(move |a| { a.set_film(format!("{}{id}", crate::glow::MARK)); a.paper_now(); a.panel.stale = true }))).collect()));
                 let glows = crate::glow::of(&self.st.film);
                 if glows.is_some() {
                     all.push(Item::Switch { name: "The pointer stirs it", on: self.st.film_stirs, go: act(|a| a.st.film_stirs = !a.st.film_stirs) });
                     all.push(rests(self));
                     if self.status.battery.is_some() { all.push(saves(self)) }
-                    all.push(row(signs::CLOSE, "Back to the picture", "", act(|a| { a.st.film.clear(); a.paper_now(); a.panel.stale = true })));
+                    all.push(row(signs::CLOSE, "Back to the picture", "", act(|a| { a.film_ends(); a.paper_now(); a.panel.stale = true })));
                 }
                 all.push(Item::Link { text: "They rest while something fills the screen. From", name: "Afterglow", go: act(|_| index::open("https://sharknado55.github.io/afterglow/")) });
                 all.push(Item::Group(signs::PLAY, "Your own video"));
                 let film = if glows.is_some() { String::new() } else { std::path::Path::new(&self.st.film).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
                 all.push(row(signs::PLAY, if film.is_empty() { "Choose a video" } else { "Another video" }, &film, act(|_| sets::choose(sets::For::Film))));
                 if !film.is_empty() {
-                    all.push(row(signs::CLOSE, "Back to the picture", "", act(|a| { a.st.film.clear(); a.paper_now(); a.panel.stale = true })));
+                    all.push(row(signs::CLOSE, "Back to the picture", "", act(|a| { a.film_ends(); a.paper_now(); a.panel.stale = true })));
                     all.push(rests(self));
                     if self.status.battery.is_some() { all.push(saves(self)) }
                 }
@@ -988,6 +1094,12 @@ impl App {
                 if !self.panel.said.is_empty() { all.push(Item::Note(self.panel.said.clone())) }
                 all.push(Item::Buttons(vec![("Cancel", false, act(|a| a.open(Page::Setups))), ("Save", true, act(|a| a.keep_setup()))]));
             }
+            Page::Scene => {
+                all.push(Item::Title("Save this scene".into()));
+                all.push(Item::Field { slot: 0, hint: "Name" });
+                all.push(Item::Note(if self.panel.said.is_empty() { "The windows that are open now, and where each one lies. Minimized ones are left out.".into() } else { self.panel.said.clone() }));
+                all.push(Item::Buttons(vec![("Cancel", false, act(|a| a.open(Page::Windows))), ("Save", true, act(|a| a.keep_scene()))]));
+            }
             Page::Tiles => {
                 all.push(Item::Title("Start menu".into()));
                 if !self.st.bar.on { all.push(Item::Note("It opens from the bar of Yugen, which is off. General has the switch.".into())); return all }
@@ -1001,6 +1113,61 @@ impl App {
                 all.push(switch("Names below the icons", m.names, |m| &mut m.names));
                 all.push(switch("Most used apps", m.often, |m| &mut m.often));
                 all.push(switch("All apps from A to Z", m.all, |m| &mut m.all));
+            }
+            Page::Windows => {
+                let o = &self.st.order;
+                all.push(Item::Title("Windows".into()));
+                let switch = |name, on: bool, f: fn(&mut crate::store::Order) -> &mut bool| Item::Switch { name, on, go: act(move |a| { let b = f(&mut a.st.order); *b = !*b }) };
+                let range = |name, value: f32, (from, to): (f32, f32), text: String, f: fn(&mut crate::store::Order) -> &mut f32| Item::Range { name, value: (value - from) / (to - from), text, hue: false, set: set(move |a, x| { let n = from + (to - from) * x; *f(&mut a.st.order) = if to > 9.0 { n.round() } else { (n * 50.0).round() / 50.0 } }) };
+                all.push(Item::Group(signs::LAYOUT, "Layout"));
+                all.push(Item::Ways);
+                if !self.folded() {
+                    all.push(Item::Fold);
+                    all.push(Item::Layouts);
+                    if o.last == Layout::Master { all.push(range("Size of the main window", o.share, (0.3, 0.75), percent(o.share), |o| &mut o.share)) }
+                    all.push(Item::Group(signs::TUNE, "Room and corners"));
+                    all.push(range("Space between windows", o.gap, (0.0, 40.0), format!("{:.0}", o.gap), |o| &mut o.gap));
+                    all.push(range("Space at the edges", o.edge, (0.0, 60.0), format!("{:.0}", o.edge), |o| &mut o.edge));
+                    all.push(range("Rounded corners", o.round, (0.0, 28.0), if o.round < 1.0 { "As in Windows".into() } else { format!("{:.0}", o.round) }, |o| &mut o.round));
+                    all.push(Item::Group(signs::PALETTE, "Light around the window in use"));
+                    all.push(switch("Show it", o.rim, |o| &mut o.rim));
+                    if o.rim {
+                        all.push(range("Thickness", o.line, (1.0, 6.0), format!("{:.1}", o.line), |o| &mut o.line));
+                        all.push(range("Glow", o.glow, (0.0, 1.0), percent(o.glow), |o| &mut o.glow));
+                    }
+                    all.push(Item::Group(signs::MOVE, "Motion"));
+                    all.push(switch("Windows glide to their place", o.moves, |o| &mut o.moves));
+                    if o.moves {
+                        all.push(range("Speed", o.pace, (0.3, 2.0), percent(o.pace), |o| &mut o.pace));
+                        all.push(range("Bounce", o.bounce, (0.0, 1.0), percent(o.bounce), |o| &mut o.bounce));
+                        all.push(Item::Choice { name: "New windows", names: vec!["Grow", "Slide in", "Fade in"], chosen: o.opens.min(2) as usize, go: (0..3).map(|i| act(move |a| a.st.order.opens = i)).collect() });
+                    }
+                    all.push(Item::Group(signs::KEYS, "Keys"));
+                    all.push(switch("Keys for the layout", o.keys, |o| &mut o.keys));
+                    if o.keys {
+                        for (i, (name, _)) in crate::store::BINDS.iter().enumerate() {
+                            let now = if self.panel.binding == Some(i) { "Press the new keys".into() } else { bound(o.bind(i)) };
+                            all.push(row("", name, &now, act(move |a| { let to = (a.panel.binding != Some(i)).then_some(i); a.ask_bind(to) })));
+                        }
+                        all.push(Item::Note("Click one and press other keys. Backspace leaves it without any.".into()));
+                    }
+                    if !o.free.is_empty() {
+                        all.push(Item::Group(signs::PIN, "Kept out of the layout"));
+                        for name in &o.free { let gone = name.clone(); all.push(row(signs::CLOSE, name.trim_end_matches(".exe"), "Take it back in", act(move |a| { let n = gone.clone(); a.st.order.free.retain(|f| *f != n) }))) }
+                    }
+                    all.push(Item::Fold);
+                }
+                all.push(Item::Group(signs::APPS, "Scenes"));
+                for s in &self.st.scenes {
+                    let (one, two) = (s.name.clone(), s.name.clone());
+                    all.push(Item::Face { font: String::new(), name: format!("{}, {}", s.name, s.says()), chosen: false, go: act(move |a| { a.close_panel(); a.scene_open(&one) }), gone: Some(act(move |a| a.st.scenes.retain(|s| s.name != two))) });
+                }
+                all.push(row(signs::PLUS, "Save the open windows as a scene", "", act(|a| a.open(Page::Scene))));
+                if !self.st.scenes.is_empty() { all.push(switch("Minimize everything else", o.clears, |o| &mut o.clears)) }
+                all.push(Item::Note("A scene opens some apps, each in its place. The search finds it by its name.".into()));
+                all.push(Item::Group(signs::VIEWS, "Overview"));
+                all.push(switch("Win + Tab shows all windows", o.tab, |o| &mut o.tab));
+                all.push(row("", "Show it now", "", act(|a| { a.close_panel(); a.toggle_over() })));
             }
             Page::Isle => {
                 all.push(Item::Title("Dynamic island".into()));
@@ -1029,6 +1196,7 @@ impl App {
                 if self.status.battery.is_some() { all.push(switch("Battery and charging", i.power, |i| &mut i.power)) }
                 all.push(switch("Headphones when they connect", i.ears, |i| &mut i.ears));
                 all.push(switch("Keeps what you copy or drag onto it", i.shelf, |i| &mut i.shelf));
+                all.extend(self.pill_items());
                 all.push(Item::Group(signs::LYRICS, "Lyrics"));
                 let words = |name, on: bool, f: fn(&mut crate::store::Words) -> &mut bool| Item::Switch { name, on, go: act(move |a| { let b = f(&mut a.st.lyrics); *b = !*b; a.isle.stale = true }) };
                 let l = &self.st.lyrics;
@@ -1044,6 +1212,7 @@ impl App {
                 all.push(Item::Chips { name: "It opens on", chosen: i.first as usize, go: (0..pages.len()).map(|n| act(move |a| a.st.isle.first = n as u8)).collect(), names: pages });
                 all.push(switch("Open with a click", i.click, |i| &mut i.click));
                 all.push(switch("Hide it until the pointer is at the top", i.shy, |i| &mut i.shy));
+                all.push(Item::Range { name: "Stays open after you change the page", value: (i.stays - 0.3) / 4.7, text: format!("{:.1} s", i.stays), hue: false, set: set(|a, to| a.st.isle.stays = ((0.3 + 4.7 * to) * 10.0).round() / 10.0) });
                 all.push(Item::End);
             }
             Page::Parts => {
@@ -1173,15 +1342,22 @@ impl App {
                 let path = app.path.clone();
                 all.push(row(signs::PLUS, if wins.is_empty() { "Open" } else { "New window" }, "", act(move |a| { a.close_panel(); index::open(&path) })));
                 all.push(row(signs::PIN, if pinned { "Take out of the bar" } else { "Keep in the bar" }, "", act(move |a| { a.pin(!pinned); a.close_panel() })));
+                if let (true, Some(w)) = (self.st.order.tiled(), wins.first()) {
+                    let (free, all_of) = (self.st.order.free.contains(&crate::tile::program(*w)), wins.clone());
+                    all.push(row(signs::LAYOUT, if free { "Put into the layout" } else { "Keep out of the layout" }, "", act(move |a| { a.tile_free(&all_of, !free); a.close_panel() })));
+                }
                 if !wins.is_empty() { all.push(row(signs::CLOSE, if wins.len() > 1 { "Close all windows" } else { "Close" }, "", act(move |a| { for w in &wins { tasks::close(*w) } a.close_panel() }))) }
             }
+            Page::Hit => if let Some(hit) = &self.find.asked { self.deeds(hit, &mut all) },
             Page::Start => match self.start.chosen.clone() {
                 Some(Chosen::App(app)) => {
                     let (here, bar) = (self.start_pinned(&app.path), self.st.pins.iter().flatten().any(|p| p.path == app.path));
+                    self.deeds(&Hit::App(app.clone()), &mut all);
                     let (one, two) = (app.clone(), app);
                     all.push(row(signs::DRAWER, if here { "Take out of Start" } else { "Pin to Start" }, "", act(move |a| { a.start_pin(&one, !here); a.close_panel() })));
                     all.push(row(signs::PIN, if bar { "Take out of the bar" } else { "Keep in the bar" }, "", act(move |a| { a.pin_app(&two, !bar); a.close_panel() })));
                 }
+                Some(Chosen::File(f)) => self.deeds(&Hit::File(f), &mut all),
                 Some(Chosen::Folder(i)) => {
                     all.push(row(signs::EDIT, "Rename", "", act(move |a| { a.close_panel(); a.start_rename(i) })));
                     all.push(row(signs::CLOSE, "Take the folder apart", "", act(move |a| { a.start_ungroup(i); a.close_panel() })));
@@ -1238,7 +1414,10 @@ impl App {
                         all.push(Item::Switch { name: "24 hours", on: whole, go: change(id, move |w| w.whole = Some(!whole)) });
                         all.push(Item::Choice { name: "Side", names: vec!["Left", "Middle"], chosen: w.middle as usize, go: vec![change(id, |w| w.middle = false), change(id, |w| w.middle = true)] });
                     }
-                    Kind::Calendar => all.push(Item::Note("The arrows show other months, a click on the name of the month brings back this one.".into())),
+                    Kind::Calendar => {
+                        all.push(self.agenda_row());
+                        all.push(Item::Note("The arrows show other months, a click on the name of the month brings back this one.".into()));
+                    }
                     Kind::Note => {
                         all.push(row(signs::EDIT, "Write", "", act(move |a| a.open(Page::Note(id)))));
                         all.push(Item::Choice { name: "Side", names: vec!["Left", "Middle"], chosen: w.middle as usize, go: vec![change(id, |w| w.middle = false), change(id, |w| w.middle = true)] });
@@ -1343,6 +1522,7 @@ impl App {
                     None => vec![("Cancel", false, act(|a| a.close_panel())), ("Add", true, save)],
                 }));
             }
+            Page::Agenda => all = self.agenda_items(),
             Page::City(id) => {
                 all.push(Item::Title("Weather for".into()));
                 all.push(Item::Field { slot: 0, hint: "City" });
@@ -1397,6 +1577,14 @@ impl App {
         self.panel.awake();
     }
 
+    fn keep_scene(&mut self) {
+        let name = self.panel.fields[0].text.trim().to_string();
+        if name.is_empty() { self.panel.said = "It needs a name.".into(); return self.panel.awake() }
+        self.scene_keep(&name);
+        if !self.st.scenes.iter().any(|s| s.name == name) { self.panel.said = "No window is open right now.".into(); return self.panel.awake() }
+        self.open(Page::Windows);
+    }
+
     fn keep_setup(&mut self) {
         let name = self.panel.fields[0].text.trim().to_string();
         if name.is_empty() || name == sets::BEFORE {
@@ -1405,6 +1593,23 @@ impl App {
         }
         self.sets_keep(&name);
         self.open(Page::Setups);
+    }
+
+    /// How much of what belongs to tiling is unfolded.
+    fn folded(&self) -> bool { !self.st.order.tiled() && self.panel.fold.at < 0.01 }
+
+    /// How high each item is right now. What unfolds opens from the top, one after the other.
+    fn highs(&self, items: &[Item]) -> Vec<f32> {
+        let mut all: Vec<f32> = items.iter().map(|i| self.tall(i)).collect();
+        let far = self.panel.fold.at;
+        if far > 0.999 && !self.panel.fold.moving() { return all }
+        let mut ends = items.iter().enumerate().filter(|i| matches!(i.1, Item::Fold)).map(|i| i.0);
+        if let (Some(a), Some(b)) = (ends.next(), ends.next()) {
+            // What lies further down than can be seen does not take part.
+            let mut room = far.max(0.0) * all[a..b].iter().sum::<f32>().min(640.0);
+            for h in &mut all[a..b] { *h = h.min(room); room -= *h }
+        }
+        all
     }
 
     /// Whether the player has words to show.
@@ -1417,6 +1622,10 @@ impl App {
             Item::Group(..) => 50.0,
             Item::End => 14.0,
             Item::Looks { .. } => 26.0 + LOOK + 28.0 + 10.0,
+            Item::Ways => (w - 12.0) / 2.0 * DESK + 54.0,
+            Item::Layouts => (w - 30.0) / 4.0 * DESK + 40.0,
+            Item::Fold => 0.0,
+            Item::Inks => 2.0 * ((w - 20.0) / 3.0 * 0.5625 + 32.0) + 6.0,
             Item::Title(_) | Item::Back(..) => NAME.high() + 14.0,
             Item::Range { .. } => 24.0 + slider::TALL,
             Item::Big { .. } => 84.0,
@@ -1451,7 +1660,7 @@ impl App {
         let menu = self.panel.page.is_some_and(menu);
         let edge = if menu { 10.0 } else { PAD };
         let big = self.panel.page.is_some_and(large);
-        let tall: f32 = if big { HEAD + self.items().iter().skip(1).map(|i| self.tall(i)).sum::<f32>() + PAD } else { self.items().iter().map(|i| self.tall(i)).sum::<f32>() + 2.0 * edge };
+        let tall: f32 = if big { HEAD + self.highs(&self.items()).iter().skip(1).sum::<f32>() + PAD } else { self.highs(&self.items()).iter().sum::<f32>() + 2.0 * edge };
         let beside = match self.panel.page { Some(Page::Widget(id) | Page::Dress(id) | Page::Note(id) | Page::Routine(id) | Page::Apps(id)) => self.desk.place_of(id), _ => None };
         // The way on through the welcome is never below the edge of a low screen.
         if matches!(self.panel.page, Some(Page::Hello(_))) {
@@ -1480,7 +1689,8 @@ impl App {
         if area != p.area {
             p.area = area;
             p.stale = true;
-            if p.up.goal > 0.0 { p.drop.go(area) }
+            // While something unfolds, the glass is exactly as far as that is.
+            if p.up.goal > 0.0 && p.fold.moving() && p.drop.left() < 1.0 { p.drop.jump(area); p.stage.stale = true } else if p.up.goal > 0.0 { p.drop.go(area) }
         }
         let most = (tall - h / s).max(0.0);
         if p.scroll.goal > most { p.scroll.goal = most }
@@ -1506,6 +1716,17 @@ impl App {
         let rolls = self.panel.scroll.step(seconds);
         flowing |= self.panel.shelf.step(seconds) | rolls;
         let leaves = self.panel.away.step(seconds);
+        // What belongs to tiling comes down once that is chosen.
+        self.panel.fold.goal = self.st.order.tiled() as u8 as f32;
+        if !matches!(self.panel.page, Some(Page::Windows | Page::Hello(4))) || self.panel.came == 0.0 { let goal = self.panel.fold.goal; self.panel.fold.jump(goal) }
+        flowing |= self.panel.fold.step(seconds);
+        // The small desktops live as long as they can be seen.
+        if matches!(self.panel.page, Some(Page::Windows | Page::Hello(4))) && self.panel.up.goal > 0.0 {
+            match crate::tile::show_rests() {
+                None => flowing = true,
+                Some(ms) => if !self.panel.beats { self.panel.beats = true; self.after(ms, act(|a| { a.panel.beats = false; a.panel.stale = true })) },
+            }
+        }
         if self.panel.came < COMES { self.panel.came = if MOVES.get() { self.panel.came + seconds } else { COMES }; flowing = true }
         if self.panel.up.goal == 0.0 && self.panel.up.at < 0.02 && self.panel.drop.left() < 4.0 && self.carries.is_none() {
             self.panel.page = None;
@@ -1626,7 +1847,8 @@ impl App {
 
     fn draw_panel(&mut self) {
         let items = self.items();
-        let highs: Vec<f32> = items.iter().map(|i| self.tall(i)).collect();
+        let highs: Vec<f32> = self.highs(&items);
+        let whole: Vec<f32> = items.iter().map(|i| self.tall(i)).collect();
         let menu = self.panel.page.is_some_and(menu);
         let shape = self.shape();
         let tall_screen = { let a = self.screen_named("").area; (a.bottom - a.top) as f32 / (a.right - a.left).max(1) as f32 };
@@ -1634,7 +1856,7 @@ impl App {
         let (rail, left, room) = self.sides();
         let big = rail > 0.0;
         let found = big && self.panel.fields.first().is_some_and(|f| !f.text.trim().is_empty());
-        let App { panel, gpu, scene, sets, song, desk, tune, lyrics, st, .. } = self;
+        let App { panel, gpu, scene, sets, song, desk, tune, lyrics, st, ink, .. } = self;
         let Panel { layer, area, scale, zones, slots, slides, faces, gliders, tiles, wheels, turns, paper, hover, press, pressed, focus, flows, drops, scroll, fields, slot, blink, shelf, from, came, was, fixed, page, stand, .. } = panel;
         let Some(layer) = layer else { return };
         // Switches and choices flow to where they are now.
@@ -1717,15 +1939,16 @@ impl App {
                         if front > 0.0 { p.fill(rect(l, t, (r - l).max(8.0), (b - t).max(8.0)), 22.0 + 70.0 * (1.0 - front).clamp(0.0, 1.0), white(0.07 + 0.11 * (1.0 - front).clamp(0.0, 1.0))) }
                     };
                     for (i, item) in items.iter().enumerate().skip(1) {
-                        if let Item::Group(..) | Item::End = item { if let Some(top) = top.take() { pane(ui.p, top, line) } }
+                        if let Item::Group(..) | Item::End = item { if let Some(top) = top.take() { if line - top > 16.0 { pane(ui.p, top, line) } } }
                         line += highs[i];
                         if let Item::Group(..) = item { top = Some(line) }
                     }
-                    if let Some(top) = top { pane(ui.p, top, line) }
+                    if let Some(top) = top { if line - top > 16.0 { pane(ui.p, top, line) } }
                 }
-                let mut nth = 0;
+                let (mut nth, mut folds) = (0, false);
                 for (i, item) in items.iter().enumerate().skip(big as usize) {
                     let high = highs[i];
+                    if let Item::Fold = item { folds = !folds }
                     ui.p.mute = y + high < -20.0 || y > h + 20.0;
                     // Its words follow one after the other.
                     let mut stood = None;
@@ -1734,6 +1957,12 @@ impl App {
                         nth += 1;
                         ui.p.mute = s < 0.12;
                         stood = Some(ui.p.lean(rect(left, y, wide, high), 0.92 + 0.08 * s, ((s - 1.0) * 40.0, (1.0 - s) * (from.1 - y) * 0.12), ((s - 0.12) * 1.3).clamp(0.0, 1.0)));
+                    }
+                    // What unfolds comes down from behind what is above it.
+                    let open = if folds && whole[i] > 0.0 { high / whole[i] } else { 1.0 };
+                    if open < 0.999 && stood.is_none() {
+                        ui.p.mute |= open < 0.2;
+                        stood = Some(ui.p.lean(rect(left, y, wide, high.max(1.0)), 0.92 + 0.08 * open, (0.0, (open - 1.0) * 16.0), ((open - 0.2) * 1.4).clamp(0.0, 1.0)));
                     }
                     let middle = |style: Style| y + (high - style.high()) / 2.0;
                     match item {
@@ -1750,8 +1979,30 @@ impl App {
                                 ui.button(spot, 18.0, go.clone(), |p| {
                                     let pic = rect(spot.x, spot.y, spot.w, LOOK);
                                     small_look(p, pic, *kind, k, accent);
+                                    p.picks(pic, k == *chosen);
                                     if k == *chosen { p.frame(pic, 18.0, white(1.0), 2.5) }
                                     p.text(name, spot.x, spot.y + LOOK + 4.0, spot.w, LABEL, if k == *chosen { white(1.0) } else { SOFT }, Side::Middle, 1);
+                                });
+                            }
+                        }
+                        Item::Fold => {}
+                        Item::Ways | Item::Layouts => {
+                            let (o, two) = (&st.order, matches!(item, Item::Ways));
+                            let (n, gap) = if two { (2, 12.0) } else { (4, 10.0) };
+                            let each = (wide - gap * (n - 1) as f32) / n as f32;
+                            for k in 0..n {
+                                let (to, shown, on) = if !two { (Layout::ALL[k + 1], Layout::ALL[k + 1], o.layout == Layout::ALL[k + 1]) } else if k == 0 { (Layout::Drift, Layout::Drift, !o.tiled()) } else { (o.last, o.last, o.tiled()) };
+                                let pic = rect(left + (each + gap) * k as f32, y + 2.0, each, each * DESK);
+                                let round = if two { 20.0 } else { 13.0 };
+                                ui.button(rect(pic.x, pic.y, pic.w, high - 8.0), round, act(move |a| { a.tile_layout(to); a.panel.stale = true }), |p| {
+                                    p.inside(pic, round, |p| { crate::tile::show(p, pic, shown, two && k == 1, o, accent); if !on { p.fill(pic, 0.0, rgb(0x0A0E14, 0.24)) } });
+                                    p.picks(pic, on);
+                                    if on { p.frame(pic.inset(-1.0), round + 1.0, white(1.0), 2.5) }
+                                    let c = if on { white(1.0) } else { SOFT };
+                                    if two {
+                                        p.text(["Drift", "Tiling"][k], pic.x, pic.bottom() + 6.0, pic.w, Style(BODY.0, 650.0, BODY.2, BODY.3), c, Side::Middle, 1);
+                                        p.text(["You place them", "They place themselves"][k], pic.x, pic.bottom() + 27.0, pic.w, SMALL, SOFT, Side::Middle, 1);
+                                    } else { p.text(Layout::NAMES[k + 1], pic.x, pic.bottom() + 7.0, pic.w, LABEL, c, Side::Middle, 1); }
                                 });
                             }
                         }
@@ -1780,6 +2031,7 @@ impl App {
                         }
                         Item::Range { name, value, text, hue: wheel, set } => {
                             let g = &gliders[&i];
+                            ui.p.slides(rect(left - 2.0, y + 22.0, wide + 4.0, slider::TALL), name, *value, text);
                             ui.p.text(name, left, y + 3.0, wide * 0.7, LABEL, SOFT, Side::Left, 1);
                             ui.p.text(text, left + wide * 0.7, y + 3.0, wide * 0.3, LABEL, white(1.0), Side::Right, 1);
                             let area = rect(left - 2.0, y + 22.0, wide + 4.0, slider::TALL);
@@ -1796,6 +2048,7 @@ impl App {
                                 let set = set.clone();
                                 ui.button(spot, each / 2.0, act(move |a| set(a, c)), |p| {
                                     let (x, y) = spot.middle();
+                                    p.names(spot, Says::Choice, &c.map_or(format!("{name}: none of its own"), |c| format!("{name}: #{c:06X}")), Some(*chosen == c));
                                     match c.map(|c| rgb(c, 1.0)).or(*none) { Some(c) => p.disc(x, y, 12.0, c), None => p.ring(x, y, 11.0, SOFT, 1.6) }
                                     if c.is_none() { p.icon(if none.is_some() { signs::WALLPAPER } else { signs::CLOSE }, x - 7.0, y - 7.0, 14.0, none.map_or(SOFT, on)) }
                                     if *chosen == c { p.ring(x, y, 14.5, white(1.0), 2.0) }
@@ -1819,9 +2072,24 @@ impl App {
                             for (k, (name, go)) in names.iter().zip(go).enumerate() {
                                 let spot = rect(left + each * (k % 4) as f32, y + 26.0 + 46.0 * (k / 4) as f32, each - 6.0, 40.0);
                                 ui.button(spot, 20.0, go.clone(), |p| {
+                                    p.picks(spot, k == *chosen);
                                     if k == *chosen { p.glass(spot, 20.0, Behind::Frost, white(0.26)) } else { p.fill(spot, 20.0, WELL) }
                                     p.text(name, spot.x, spot.y + 20.0 - LABEL.high() / 2.0, spot.w, LABEL, if k == *chosen { white(1.0) } else { SOFT }, Side::Middle, 1);
                                 });
+                            }
+                        }
+                        Item::Inks => {
+                            let each = (wide - 20.0) / 3.0;
+                            let tall = each * 0.5625;
+                            ink.over.set(None);
+                            for (k, name) in crate::ink::WAYS.iter().enumerate() {
+                                let spot = rect(left + (each + 10.0) * (k % 3) as f32, y + (tall + 32.0) * (k / 3) as f32, each, tall);
+                                if ui.hover == Some(ui.zones.len()) { ink.over.set(Some(k)) }
+                                let on = !st.ink.shuffle && st.ink.style as usize == k;
+                                ui.button(spot, 14.0, act(move |a| { (a.st.ink.style, a.st.ink.shuffle) = (k as u8, false); a.panel.stale = true }), |p| match ink.sample(k) { Some(c) => p.photo(&c.bitmap, spot, 14.0), _ => p.fill(spot, 14.0, WELL) });
+                                ui.p.names(spot, Says::Choice, name, Some(on));
+                                if on { ui.p.frame(rect(spot.x - 3.0, spot.y - 3.0, spot.w + 6.0, spot.h + 6.0), 17.0, bright(accent), 2.5) }
+                                ui.p.text(name, spot.x, spot.bottom() + 5.0, each, LABEL, if on { white(1.0) } else { SOFT }, Side::Middle, 1);
                             }
                         }
                         Item::Pictures(all) => {
@@ -1830,6 +2098,7 @@ impl App {
                             for (k, (key, name, go)) in all.iter().enumerate() {
                                 let spot = rect(left + (each + 10.0) * (k % 3) as f32, y + (tall + 32.0) * (k / 3) as f32, each, tall);
                                 ui.button(spot, 14.0, go.clone(), |p| match sets.pictures.get(key) { Some(Some(b)) => p.photo(b, spot, 14.0), _ => p.fill(spot, 14.0, WELL) });
+                                ui.p.names(spot, Says::Choice, name, Some(*key == *paper));
                                 if *key == *paper {
                                     ui.p.frame(rect(spot.x - 3.0, spot.y - 3.0, spot.w + 6.0, spot.h + 6.0), 17.0, bright(accent), 2.5);
                                     ui.p.disc(spot.right() - 17.0, spot.y + 17.0, 11.0, accent);
@@ -1856,6 +2125,7 @@ impl App {
                             slots.push((ui.zones.len(), n, area));
                             ui.zones.push(Zone { area, act: act(move |a| { a.panel.slot = Some(n); a.panel.awake() }) });
                             let (f, style, inner) = (&fields[n], LARGE.size(19.0), wide - 40.0);
+                            ui.p.says(area, || What::Is { kind: Says::Edit, name: Some(hint.to_string()), value: Some(f.text.clone()), on: None, level: None });
                             ui.p.fill(area, 24.0, WELL);
                             let (x, top) = (area.x + 20.0, area.y + 18.0);
                             if f.text.is_empty() { ui.p.text(hint, x, top, inner, style, white(0.55), Side::Left, 1); }
@@ -1888,18 +2158,23 @@ impl App {
                             let flow = flows[&i];
                             ui.choice(rect(left, y + 26.0, wide, 46.0), names, &flow, drops[&i].at, *chosen, go.clone());
                         }
-                        Item::Slider { sign, text, set, tap, more, .. } => {
+                        Item::Slider { sign, text, set, tap, more, value } => {
                             let area = rect(left + 34.0, y + 6.0, wide - 34.0 - 42.0 - 26.0, slider::TALL);
                             let line = area.middle().1;
-                            if let Some(tap) = tap { ui.zones.push(Zone { area: rect(left - 6.0, line - 17.0, 34.0, 34.0), act: tap.clone() }) }
+                            if let Some(tap) = tap {
+                                ui.p.names(rect(left - 6.0, line - 17.0, 34.0, 34.0), Says::Button, if *sign == signs::SUN { "Brightness" } else { "Sound on or off" }, None);
+                                ui.zones.push(Zone { area: rect(left - 6.0, line - 17.0, 34.0, 34.0), act: tap.clone() })
+                            }
                             slides.push((ui.zones.len(), i, area, set.clone()));
                             if ui.focus == Some(ui.zones.len()) { ui.p.frame(area.inset(3.0), 18.0, bright(accent), 2.0) }
                             ui.zones.push(Zone { area, act: act(|_| {}) });
                             ui.p.icon(sign, left, line - 11.0, 22.0, bright(accent));
+                            ui.p.slides(area, if *sign == signs::SUN { "Brightness" } else { "Sound" }, *value, text);
                             slider::draw(ui.p, area, &gliders[&i], Track::Fill(bright(accent)));
                             ui.p.text(text, left + wide - 64.0, line - LABEL.high() / 2.0, 38.0, LABEL, white(1.0), Side::Right, 1);
                             if let Some(more) = more {
                                 let at = rect(left + wide - 20.0, line - 19.0, 28.0, 38.0);
+                                ui.p.names(at, Says::Button, "Sound of each app", None);
                                 ui.button(at, 12.0, more.clone(), |p| p.icon(signs::PAGE_NEXT, at.middle().0 - 11.0, line - 11.0, 22.0, white(0.85)));
                             }
                         }
@@ -1912,6 +2187,8 @@ impl App {
                                 Some(Some(face)) => p.glyph(face, rect(left, at.y + 5.0, 28.0, 28.0)),
                                 _ => p.icon(signs::SOUND, left + 2.0, at.y + 7.0, 24.0, white(0.9)),
                             });
+                            ui.p.slides(area, name, *value, "");
+                            ui.p.names(at, Says::Switch, &format!("Mute {name}"), Some(*muted));
                             ui.p.text(name, area.x + 2.0, y + 2.0, area.w, LABEL, if *muted { SOFT } else { white(1.0) }, Side::Left, 1);
                             slides.push((ui.zones.len(), i, area, set.clone()));
                             if ui.focus == Some(ui.zones.len()) { ui.p.frame(area.inset(3.0), 18.0, bright(accent), 2.0) }
@@ -1955,6 +2232,8 @@ impl App {
                         Item::Step { name, value, less, more } => {
                             ui.p.text(name, left, middle(BODY), wide - 170.0, BODY, white(1.0), Side::Left, 1);
                             ui.round(rect(left + wide - 152.0, y + 4.0, 38.0, 38.0), signs::MINUS, less.clone());
+                            ui.p.names(rect(left + wide - 152.0, y + 4.0, 38.0, 38.0), Says::Button, &format!("{name}: less"), None);
+                            ui.p.names(rect(left + wide - 38.0, y + 4.0, 38.0, 38.0), Says::Button, &format!("{name}: more"), None);
                             ui.p.text(value, left + wide - 114.0, middle(BODY), 76.0, BODY, white(1.0), Side::Middle, 1);
                             ui.round(rect(left + wide - 38.0, y + 4.0, 38.0, 38.0), signs::PLUS, more.clone());
                         }
@@ -1993,6 +2272,7 @@ impl App {
                 });
             });
         });
+        crate::say::tell(Who::Panel, 0, (area.x, area.y), *scale, || Spot::of(&made));
         *zones = made;
     }
 
@@ -2118,7 +2398,7 @@ impl App {
     pub fn panel_char(&mut self, c: char) {
         if unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 && unsafe { GetKeyState(VK_MENU.0 as i32) } >= 0 { return }
         // In the settings it looks for what is typed, without a click on the field.
-        if self.panel.slot.is_none() && self.panel.shown().is_some_and(large) && !self.panel.recording && !c.is_control() && !c.is_whitespace() { self.panel.slot = Some(0) }
+        if self.panel.slot.is_none() && self.panel.shown().is_some_and(large) && !self.panel.recording && self.panel.binding.is_none() && !c.is_control() && !c.is_whitespace() { self.panel.slot = Some(0) }
         if let (Some(d), Some(t), None) = (c.to_digit(10), self.wheel_in_use(), self.panel.slot) { return self.spin(&t, |w, t| w.digit(d as usize, t.many, t.round)) }
         let Some(n) = self.panel.slot else { return };
         self.panel.fields[n].put(&c.to_string());
@@ -2154,6 +2434,7 @@ impl App {
         self.follow_caret();
         let first = self.panel.fields[0].text.clone();
         if let Some(Page::Note(id) | Page::Widget(id) | Page::Routine(id)) = self.panel.page.filter(|p| live(*p)) { if let Some(w) = self.st.widget_mut(id) { w.text = first } }
+        if self.panel.page == Some(Page::Agenda) { self.panel.said.clear() }
         if let Some(Page::City(_) | Page::Hello(CITY)) = self.panel.page {
             self.panel.turn += 1;
             let turn = self.panel.turn;
@@ -2165,6 +2446,10 @@ impl App {
         if self.carries.is_some() && key == VK_ESCAPE { return self.carry_back() }
         let down = |k: VIRTUAL_KEY| unsafe { GetKeyState(k.0 as i32) } < 0;
         let (ctrl, shift, alt) = (down(VK_CONTROL), down(VK_SHIFT), down(VK_MENU));
+        if self.panel.binding.is_some() {
+            if matches!(key, VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN) { return }
+            return self.bound(alt as u32 | (ctrl as u32) << 1 | (shift as u32) << 2 | ((down(VK_LWIN) || down(VK_RWIN)) as u32) << 3, key.0 as u32);
+        }
         if self.panel.recording {
             if key == VK_ESCAPE { return self.record(false) }
             if matches!(key, VK_CONTROL | VK_SHIFT | VK_MENU | VK_LWIN | VK_RWIN) { return }
@@ -2219,9 +2504,11 @@ impl App {
                 (_, Some(Page::Task(_)), Some(1)) if !self.panel.fields[1].text.trim().is_empty() => self.add_step(),
                 (_, Some(Page::Task(_)), Some(_)) => { self.keep_task(); self.close_panel() }
                 (_, Some(Page::City(_) | Page::Hello(CITY)), Some(_)) => self.ask_city(),
+                (_, Some(Page::Agenda), Some(_)) => self.keep_agenda(),
                 (_, Some(Page::Routine(_)), Some(1)) => self.add_daily(),
                 (_, Some(Page::Apps(id)), Some(_)) => if let Some(app) = self.found_apps(id).first().filter(|_| !self.panel.fields[0].text.trim().is_empty()) { let app = app.clone(); self.add_app(id, &app) },
                 (_, Some(Page::Keep), Some(_)) => self.keep_setup(),
+                (_, Some(Page::Scene), Some(_)) => self.keep_scene(),
                 (_, Some(Page::Widget(_)), Some(_)) => self.close_panel(),
                 (Some(z), ..) if z < self.panel.zones.len() => { let go = self.panel.zones[z].act.clone(); go(self) }
                 _ => {}
@@ -2249,6 +2536,8 @@ impl App {
 
 /// The height of the small pictures of a choice.
 const LOOK: f32 = 78.0;
+/// How high a small desktop is for its width.
+const DESK: f32 = 0.64;
 
 /// What a setting is called, with everything that can be chosen there.
 fn said(item: &Item) -> Option<String> {
@@ -2357,6 +2646,88 @@ fn small_look(p: &mut Painter, pic: Rect, kind: Kinds, which: usize, accent: Col
     }
 }
 
+/// The settings of the pills beside the island.
+impl App {
+    fn pill_items(&self) -> Vec<Item> {
+        let i = &self.st.isle;
+        let switch = |name, on: bool, f: fn(&mut crate::store::Isle) -> &mut bool| Item::Switch { name, on, go: act(move |a| { let b = f(&mut a.st.isle); *b = !*b }) };
+        let mut all = vec![
+            Item::Group(signs::VIEWS, "Pills beside it"),
+            switch("Who uses the microphone and the camera", i.spy, |i| &mut i.spy),
+            switch("Downloads", i.loads, |i| &mut i.loads),
+            switch("A new version of Yugen", i.news, |i| &mut i.news),
+            switch("The next appointment", i.meets, |i| &mut i.meets),
+            switch("Only icons until you point at them", i.brief, |i| &mut i.brief),
+        ];
+        if i.meets { all.push(self.agenda_row()) }
+        if i.meets && !self.st.agenda.link.is_empty() {
+            const BEFORE: [u8; 3] = [5, 10, 30];
+            all.push(Item::Choice { name: "It comes", names: vec!["5 min before", "10 min before", "30 min before"], chosen: BEFORE.iter().position(|b| *b == self.st.agenda.before).unwrap_or(1), go: BEFORE.map(|b| act(move |a| a.st.agenda.before = b)).into() });
+        }
+        all
+    }
+
+    /// Leads to the calendar whose appointments are shown.
+    fn agenda_row(&self) -> Item {
+        let more = if self.st.agenda.link.is_empty() { "Choose" } else if self.news.agenda.said.is_empty() { "Connected" } else { "No answer" };
+        Item::Row { sign: signs::CALENDAR, name: "Your calendar".into(), more: more.into(), go: act(|a| a.open(Page::Agenda)) }
+    }
+
+    fn agenda_items(&self) -> Vec<Item> {
+        let mut all = vec![Item::Title("Your calendar".into())];
+        let said = |all: &mut Vec<Item>, text: &str| all.push(Item::Note(text.into()));
+        if self.st.agenda.link.is_empty() {
+            all.push(Item::Field { slot: 0, hint: "Its secret address" });
+            if !self.panel.said.is_empty() { said(&mut all, &self.panel.said) }
+            said(&mut all, "Google Calendar: Settings, then your calendar on the left, then \u{201C}Secret address in iCal format\u{201D}.");
+            said(&mut all, "Outlook: Settings, Calendar, Shared calendars, publish it, then copy the ICS link.");
+            said(&mut all, "Whoever has this address can read the calendar. It stays on this PC and is not part of a setup you share.");
+            all.push(Item::Buttons(vec![("Cancel", false, act(|a| a.close_panel())), ("Connect", true, act(|a| a.keep_agenda()))]));
+            return all;
+        }
+        let (dates, now) = (crate::ical::all(), day::now());
+        if !self.news.agenda.said.is_empty() { said(&mut all, self.news.agenda.said) } else if self.agenda_waits() && dates.days.is_empty() { said(&mut all, "Looking") } else if dates.next.is_empty() { said(&mut all, "It is connected. There is nothing in the next weeks.") }
+        for m in dates.next.iter().filter(|m| m.end > now).take(4) {
+            let link = m.link.clone();
+            all.push(Item::Row { sign: signs::CALENDAR, name: m.name.clone(), more: self.says_when(m, now), go: act(move |a| if let Some(l) = &link { a.close_panel(); index::open(l) }) });
+        }
+        all.push(Item::Line);
+        all.push(Item::Row { sign: signs::REMOVE, name: "Disconnect it".into(), more: String::new(), go: act(|a| { a.agenda_from(String::new()); a.open(Page::Agenda) }) });
+        all
+    }
+
+    /// The day and the time of an appointment in a few words.
+    fn says_when(&self, m: &crate::ical::Meet, now: i64) -> String { crate::more::says_when(m, now, self.st.widgets.iter().find_map(|w| w.whole).unwrap_or_else(crate::store::whole_day)) }
+
+    fn keep_agenda(&mut self) {
+        let text = self.panel.fields[0].text.trim().to_string();
+        if text.is_empty() { return }
+        if crate::ical::address(&text).is_none() {
+            self.panel.said = "That does not look right. It begins with https:// or webcal://".into();
+            return self.panel.awake();
+        }
+        self.agenda_from(text);
+        self.open(Page::Agenda);
+    }
+
+    /// Looking for a newer Yugen.
+    fn fresh_items(&self) -> Vec<Item> {
+        let n = &self.news.fresh;
+        let mut all = vec![Item::Group(signs::STAR, "Updates")];
+        if let Some(r) = &n.found {
+            use crate::fresh::Stage::*;
+            let more = match &n.stage { Ready if crate::fresh::can() => "Update".into(), Ready => "Opens GitHub".into(), Loading(part) => format!("{:.0}%", part * 100.0), Installing => "Opens again in a moment".into(), Failed(_) => "Try again".into() };
+            all.push(Item::Row { sign: signs::BOLT, name: format!("Yugen {}", r.name), more, go: act(|a| a.fresh_go()) });
+            if let Failed(why) = &n.stage { all.push(Item::Note(why.clone())) }
+            let page = r.page.clone();
+            all.push(Item::Row { sign: signs::NOTE, name: "What is new".into(), more: "Opens GitHub".into(), go: act(move |a| { a.close_panel(); index::open(&page) }) });
+        }
+        all.push(Item::Choice { name: "Look for a new version", names: vec!["Every day", "Every hour", "Never"], chosen: self.st.updates.every.min(2) as usize, go: (0..3).map(|i| act(move |a: &mut App| a.st.updates.every = i)).collect() });
+        all.push(Item::Row { sign: signs::AGAIN, name: "Check now".into(), more: self.fresh_says(), go: act(|a| a.fresh_ask()) });
+        all
+    }
+}
+
 /// How far the text of a field is pushed to the left so the caret can be seen.
 fn push(gpu: &Gpu, f: &Field, room: f32, style: Style) -> f32 { (gpu.measure(&f.text[..f.at], style, 1e5, 1).0 - room + 2.0).max(0.0) }
 
@@ -2372,6 +2743,7 @@ pub fn draw_field(p: &mut Painter, area: Rect, f: &Field, hint: &str, active: bo
 pub fn words_in(p: &mut Painter, area: Rect, f: &Field, hint: &str, active: bool, lit: bool, accent: Color, style: Style, pad: f32) {
     let inner = rect(area.x + pad, area.y, area.w - 2.0 * pad, area.h);
     let y = area.y + (area.h - style.high()) / 2.0;
+    p.says(area, || What::Is { kind: Says::Edit, name: Some(hint.into()), value: Some(f.text.clone()), on: None, level: None });
     p.clipped(rect(inner.x - 2.0, inner.y, inner.w + 4.0, inner.h), |p| {
         if f.text.is_empty() { p.text(hint, inner.x, y, inner.w, style, white(0.55), Side::Left, 1); }
         let x = inner.x - if active { push(p.gpu, f, inner.w, style) } else { 0.0 };
@@ -2405,5 +2777,9 @@ mod tests {
         assert_eq!(super::keys((1, 0x20)), "Alt + Space");
         assert_eq!(super::keys((6, 0x4B)), "Ctrl + Shift + K");
         assert_eq!(super::keys((8, 0x74)), "Win + F5");
+        assert_eq!((super::bound((12, 0x25)), super::bound((8, 0x51)), super::bound((0, 0))), ("Win + Shift + Arrows".into(), "Win + Q".into(), "None".into()));
+        let mut o = crate::store::Order::default();
+        o.rebind(3, (8, 0x51));
+        assert_eq!((o.bind(0), o.bind(3), o.bind(1)), ((0, 0), (8, 0x51), (8, 0x54)));
     }
 }

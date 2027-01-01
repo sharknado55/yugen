@@ -4,7 +4,9 @@ use crate::geo::{rect, Rect};
 use crate::gpu::{pcw, rgb, wide, Color, Gpu};
 use crate::store::{Glass, Look};
 use windows::core::{Result, PCWSTR};
-use windows::Win32::Foundation::{GENERIC_READ, RECT};
+use windows::Win32::Foundation::{GENERIC_READ, HWND, RECT};
+use windows::Win32::Graphics::Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, HDC};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, FindWindowW, GetWindowRect, IsWindowVisible};
 use windows::Win32::Graphics::{Direct3D11::ID3D11ShaderResourceView, Imaging::*};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::UI::Shell::{DesktopWallpaper, IDesktopWallpaper, DESKTOP_WALLPAPER_POSITION, DWPOS_CENTER, DWPOS_FIT, DWPOS_FILL, DWPOS_SPAN, DWPOS_STRETCH, DWPOS_TILE};
@@ -79,6 +81,8 @@ pub struct Raw {
     pub frost: Vec<u8>,
     pub accent: Color,
     pub dim: f32,
+    /// A quarter of its size, and still sharp. Empty for what is not the wallpaper.
+    pub tiny: (usize, usize, Vec<u8>),
 }
 
 fn text(from: windows::core::PWSTR) -> String {
@@ -125,7 +129,10 @@ pub fn filled((pw, ph, from): &crate::index::Picture, w: i32, h: i32, look: &Loo
 }
 
 /// Takes a while, so not for the thread that draws. [all] is the area of all screens together, [clear] whether there is any clear glass.
-pub fn read(all: RECT, look: &Look, clear: bool) -> Raw {
+pub fn read(all: RECT, look: &Look, clear: bool) -> Raw { made(all, paper(all, None), look, clear) }
+
+/// The wallpaper on all screens as Windows shows it, or [other] as if it were that.
+pub fn paper(all: RECT, other: Option<&str>) -> Vec<u8> {
     let (w, h) = ((all.right - all.left).max(1) as usize, (all.bottom - all.top).max(1) as usize);
     let mut pixels = vec![0u8; w * h * 4];
     unsafe {
@@ -139,25 +146,71 @@ pub fn read(all: RECT, look: &Look, clear: bool) -> Raw {
                 // Screens that are switched off have no place.
                 let Ok(place) = shell.GetMonitorRECT(pcw(&id)) else { continue };
                 if place.right <= place.left { continue }
-                let file = shell.GetWallpaper(pcw(&id)).map(text).unwrap_or_default();
+                let file = other.map_or_else(|| shell.GetWallpaper(pcw(&id)).map(text).unwrap_or_default(), str::to_string);
                 // Without a picture there is only the plain colour.
                 if file.is_empty() { continue }
-                for file in [file, kept()] {
+                for file in [file, if other.is_none() { kept() } else { String::new() }] {
                     if lay(&file, place, if position == DWPOS_SPAN { all } else { place }, all, position, &mut pixels, w).is_ok() { break }
                 }
             }
         }
     }
-    let instead = INSTEAD.lock().unwrap().clone();
+    let instead = other.map(str::to_string).or_else(|| INSTEAD.lock().unwrap().clone());
     for s in crate::pretended() { let _ = lay(&instead.clone().or(std::env::var("SERENITY_WALL").ok()).unwrap_or(kept()), s.area, s.area, all, DWPOS_FILL, &mut pixels, w); }
-    made(all, pixels, look, clear)
+    pixels
 }
 
-fn made(all: RECT, pixels: Vec<u8>, look: &Look, clear: bool) -> Raw {
+/// What another window shows, even where others lie over it. [all] is the part of the screen that is asked for.
+pub fn photo(window: HWND, all: RECT) -> Option<Vec<u8>> {
+    #[link(name = "user32")]
+    extern "system" { fn PrintWindow(window: HWND, on: HDC, how: u32) -> i32; }
+    let (w, h) = ((all.right - all.left).max(1), (all.bottom - all.top).max(1));
+    unsafe {
+        let mut r = RECT::default();
+        GetWindowRect(window, &mut r).ok()?;
+        if r.left > all.left || r.top > all.top || r.right < all.right || r.bottom < all.bottom { return None }
+        let (rw, rh) = (r.right - r.left, r.bottom - r.top);
+        let dc = CreateCompatibleDC(None);
+        let info = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: rw, biHeight: -rh, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+        let mut bits = std::ptr::null_mut();
+        let Ok(map) = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0) else { let _ = DeleteDC(dc); return None };
+        let old = SelectObject(dc, map);
+        // 2 asks for what the graphics chip has drawn as well.
+        let done = PrintWindow(window, dc, 2) != 0;
+        let _ = GdiFlush();
+        let pixels = done.then(|| {
+            let all_of = std::slice::from_raw_parts(bits as *const u8, rw as usize * rh as usize * 4);
+            let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+            for y in 0..h as usize { let from = ((y + (all.top - r.top) as usize) * rw as usize + (all.left - r.left) as usize) * 4; out.extend_from_slice(&all_of[from..from + w as usize * 4]) }
+            for p in out.chunks_exact_mut(4) { p[3] = 255 }
+            out
+        });
+        SelectObject(dc, old);
+        let _ = (DeleteObject(map), DeleteDC(dc));
+        pixels
+    }
+}
+
+fn icon_list() -> Option<(HWND, HWND)> {
+    unsafe {
+        let top = FindWindowW(windows::core::w!("Progman"), None).ok()?;
+        let view = FindWindowExW(top, None, windows::core::w!("SHELLDLL_DefView"), None).ok()?;
+        Some((top, FindWindowExW(view, None, windows::core::w!("SysListView32"), None).ok()?))
+    }
+}
+
+/// The desktop of Windows with its icons.
+pub fn desktop(all: RECT) -> Option<Vec<u8>> { photo(unsafe { FindWindowW(windows::core::w!("Progman"), None) }.ok()?, all) }
+pub fn has_icons() -> bool { icon_list().is_some_and(|l| unsafe { IsWindowVisible(l.1) }.as_bool()) }
+
+pub fn made(all: RECT, pixels: Vec<u8>, look: &Look, clear: bool) -> Raw {
     let (w, h) = ((all.right - all.left).max(1) as usize, (all.bottom - all.top).max(1) as usize);
     let raw = frost(&pixels, w, h, look.blur);
+    let (mut two, mut four) = (Vec::new(), Vec::new());
+    let (hw, hh) = halve(&pixels, w, h, &mut two);
+    let (tw, th) = halve(&two, hw, hh, &mut four);
     let (cw, ch, pixels) = if !clear { (0, 0, Vec::new()) } else if look.haze > 0.01 { haze(&pixels, w, h, look.haze) } else { (w, h, pixels) };
-    Raw { x: all.left, y: all.top, w, h, pixels, cw, ch, fw: raw.0, fh: raw.1, frost: raw.2, accent: raw.3, dim: raw.4 }
+    Raw { x: all.left, y: all.top, w, h, pixels, cw, ch, fw: raw.0, fh: raw.1, frost: raw.2, accent: raw.3, dim: raw.4, tiny: (tw, th, four) }
 }
 
 /// How far hazy glass blurs, in pixels, and how much smaller its picture may be for that.
@@ -177,7 +230,7 @@ pub fn behind(a: RECT, pixels: &[u8], look: &Look) -> Raw {
         copy.extend_from_slice(pixels);
         (w, h, copy)
     };
-    Raw { x: a.left, y: a.top, w, h, pixels, cw, ch, fw: f.0, fh: f.1, frost: f.2, accent: f.3, dim: f.4 }
+    Raw { x: a.left, y: a.top, w, h, pixels, cw, ch, fw: f.0, fh: f.1, frost: f.2, accent: f.3, dim: f.4, tiny: Default::default() }
 }
 
 /// Memory of pictures that were used, for the next ones. Many times a second it is quicker than asking Windows for more.
@@ -191,7 +244,7 @@ pub fn behind_half(a: RECT, pixels: Vec<u8>, w: usize, h: usize, look: &Look) ->
     let far = if look.haze > 0.01 { reach(look.haze) / 2.0 } else { 0.0 };
     // Half the size is a little out of focus already.
     let (cw, ch, pixels) = if look.glass != Glass::Liquid { (0, 0, Vec::new()) } else if far < 2.2 { (w, h, pixels) } else { hazed(&pixels, w, h, far, ((far / 1.5) as usize).clamp(2, 8)) };
-    Raw { x: a.left, y: a.top, w: (a.right - a.left) as usize, h: (a.bottom - a.top) as usize, pixels, cw, ch, fw: f.0, fh: f.1, frost: f.2, accent: f.3, dim: f.4 }
+    Raw { x: a.left, y: a.top, w: (a.right - a.left) as usize, h: (a.bottom - a.top) as usize, pixels, cw, ch, fw: f.0, fh: f.1, frost: f.2, accent: f.3, dim: f.4, tiny: Default::default() }
 }
 
 /// Four pixels become one.
@@ -371,18 +424,18 @@ fn frost(pixels: &[u8], w: usize, h: usize, by: f32) -> Frost {
 }
 
 /// Frost, and what else is known about a picture once it is made.
-pub struct Soft { pub w: usize, pub h: usize, pub pixels: Vec<u8>, pub accent: Color, pub dim: f32 }
+pub struct Soft { pub w: usize, pub h: usize, pub pixels: Vec<u8>, pub accent: Color, pub dim: f32, /** The same as it is on the screen. */ pub plain: Vec<u8> }
 
 /// Makes frost of a small picture whose alpha says how busy it is there.
 pub fn soft(mut small: Vec<u8>, fw: usize, fh: usize, by: f32) -> Soft {
     let mut busy: Vec<[f32; 1]> = small.chunks_exact(4).map(|p| [p[3] as f32]).collect();
     let average = small.chunks_exact(4).map(light).sum::<f32>() / (fw * fh) as f32;
-    let accent = accent(&small);
+    let (accent, plain) = (accent(&small), small.clone());
     let most = if average > GLASS { GLASS / average } else { 2.2 };
     soften(&mut small, fw, fh, (3.0 + 33.0 * by * by).round() as usize, most);
     for _ in 0..2 { blur(&mut busy, fw, 5) }
     for (p, b) in small.chunks_exact_mut(4).zip(&busy) { p[3] = b[0].min(255.0) as u8 }
-    Soft { w: fw, h: fh, pixels: small, accent, dim: most.min(1.0) }
+    Soft { w: fw, h: fh, pixels: small, accent, dim: most.min(1.0), plain }
 }
 
 fn accent(pixels: &[u8]) -> Color {

@@ -25,13 +25,17 @@ pub struct Forecast {
 }
 
 /// Asks a server over https. Waits for the answer, so not for the thread that draws.
-pub fn get(host: &str, path: &str) -> Result<String> {
+pub fn get(host: &str, path: &str) -> Result<String> { ask(host, path, "desktop-widgets", 1 << 20, |_| {}).map(|all| String::from_utf8_lossy(&all).into_owned()) }
+
+/// The same for anything that is not larger than [most], under a name that says who asks. [came] hears how much is there already.
+pub fn ask(host: &str, path: &str, name: &str, most: usize, mut came: impl FnMut(usize)) -> Result<Vec<u8>> {
+    const FAILED: HRESULT = HRESULT(0x80004005u32 as i32);
     struct Handle(*mut std::ffi::c_void);
     impl Drop for Handle { fn drop(&mut self) { if !self.0.is_null() { unsafe { let _ = WinHttpCloseHandle(self.0); } } } }
     let made = |h: *mut std::ffi::c_void| if h.is_null() { Err(windows::core::Error::from_win32()) } else { Ok(Handle(h)) };
-    let (host, path) = (crate::gpu::wide(host), crate::gpu::wide(path));
+    let (host, path, name) = (crate::gpu::wide(host), crate::gpu::wide(path), crate::gpu::wide(name));
     unsafe {
-        let session = made(WinHttpOpen(w!("desktop-widgets"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
+        let session = made(WinHttpOpen(PCWSTR(name.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, PCWSTR::null(), PCWSTR::null(), 0))?;
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 10_000)?;
         let link = made(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), INTERNET_DEFAULT_HTTPS_PORT, 0))?;
         let ask = made(WinHttpOpenRequest(link.0, w!("GET"), PCWSTR(path.as_ptr()), PCWSTR::null(), PCWSTR::null(), std::ptr::null(), WINHTTP_FLAG_SECURE))?;
@@ -39,16 +43,18 @@ pub fn get(host: &str, path: &str) -> Result<String> {
         WinHttpReceiveResponse(ask.0, std::ptr::null_mut())?;
         let (mut status, mut size) = (0u32, 4u32);
         WinHttpQueryHeaders(ask.0, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, PCWSTR::null(), Some(&mut status as *mut u32 as *mut _), &mut size, std::ptr::null_mut())?;
-        if status != 200 { return Err(HRESULT(0x80004005u32 as i32).into()) }
+        if status != 200 { return Err(FAILED.into()) }
         let mut all = Vec::new();
         let mut part = [0u8; 8192];
         loop {
             let mut read = 0;
             WinHttpReadData(ask.0, part.as_mut_ptr() as *mut _, part.len() as u32, &mut read)?;
-            if read == 0 || all.len() > 1 << 20 { break }
+            if read == 0 { break }
             all.extend_from_slice(&part[..read as usize]);
+            if all.len() > most { return Err(FAILED.into()) }
+            came(all.len());
         }
-        Ok(String::from_utf8_lossy(&all).into_owned())
+        Ok(all)
     }
 }
 

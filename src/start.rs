@@ -9,6 +9,7 @@ use crate::gpu::*;
 use crate::index::{self, File, Picture};
 use crate::motion::*;
 use crate::panel::{place_in, words_in, Page};
+use crate::say::Spot;
 use crate::signs;
 use crate::behind::seen;
 use crate::store::{Edge, Menu, Tile};
@@ -81,7 +82,7 @@ struct Held {
 
 /// What the menu of the right button is about.
 #[derive(Clone)]
-pub enum Chosen { App(index::App), Folder(usize) }
+pub enum Chosen { App(index::App), Folder(usize), File(index::File) }
 
 pub struct Start {
     pub window: HWND,
@@ -101,7 +102,7 @@ pub struct Start {
     scroll: Spring,
     /// How much there is to scroll.
     whole: f32,
-    field: Field,
+    pub field: Field,
     hits: Vec<Hit>,
     files: Vec<File>,
     picked: usize,
@@ -541,7 +542,7 @@ impl App {
                     Some(Thing::Tile(i)) => self.st.tiles.iter().flatten().nth(i).map(|t| if t.apps.len() > 1 { Chosen::Folder(i) } else { Chosen::App(t.apps[0].clone()) }),
                     Some(Thing::Inner(i)) => s.folder.and_then(|f| self.st.tiles.as_ref()?.get(f)?.apps.get(i)).map(|a| Chosen::App(a.clone())),
                     Some(Thing::App(a)) => Some(Chosen::App(a)),
-                    Some(Thing::Hit(i)) => match s.hits.get(i) { Some(Hit::App(a)) => Some(Chosen::App(a.clone())), _ => None },
+                    Some(Thing::Hit(i)) => match s.hits.get(i) { Some(Hit::App(a)) => Some(Chosen::App(a.clone())), Some(Hit::File(f)) => Some(Chosen::File(f.clone())), _ => None },
                     _ => None,
                 };
                 if app.is_none() { return }
@@ -687,6 +688,7 @@ impl App {
             if let Some(l) = &mut layer {
                 let mut zones = Vec::new();
                 let _ = gpu.paint(l, s.area.w as u32, s.area.h as u32, (s.area.x, s.area.y), s.scale, scene, |p| zones = draw(s, p, &st.menu, st.tiles.as_deref().unwrap_or_default(), &st.used, st.engine, &find.apps, scene.accent));
+                crate::say::tell(Who::Start, 0, (s.area.x, s.area.y), s.scale, || zones.iter().enumerate().filter(|(_, z)| z.1 != Thing::Well).map(|(i, z)| Spot { area: z.0, zone: Some(i), is: None }).collect());
                 s.zones = zones;
             }
             s.layer = layer;

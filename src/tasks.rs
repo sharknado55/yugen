@@ -36,6 +36,8 @@ pub struct Win {
 pub struct Ground {
     pub maximized: bool,
     pub fullscreen: bool,
+    /// Windows share the screen in a layout, which leaves as little of it as a maximized one.
+    pub tiled: bool,
     /// Another window lies where the pill is.
     pub covered: bool,
     /// A game runs somewhere, also in a window or minimized.
@@ -43,6 +45,8 @@ pub struct Ground {
     /// It is what is used right now.
     pub plays: bool,
 }
+
+impl Ground { pub fn full(&self) -> bool { self.maximized || self.tiled } }
 
 pub fn title(window: HWND) -> String {
     let mut text = [0u16; 256];
@@ -56,7 +60,7 @@ pub fn class(window: HWND) -> String {
     String::from_utf16_lossy(&text[..n])
 }
 
-fn shown(window: HWND) -> bool {
+pub fn shown(window: HWND) -> bool {
     unsafe {
         if !IsWindowVisible(window).as_bool() { return false }
         let mut cloaked = 0u32;
@@ -164,7 +168,7 @@ pub fn guest(screens: &[RECT]) -> bool {
 }
 
 /// Whether a window belongs into a taskbar, by the rules of Windows.
-fn belongs(window: HWND) -> bool {
+pub fn belongs(window: HWND) -> bool {
     unsafe {
         let style = WINDOW_EX_STYLE(GetWindowLongPtrW(window, GWL_EXSTYLE) as u32);
         if !IsWindowVisible(window).as_bool() { return false }
@@ -174,7 +178,16 @@ fn belongs(window: HWND) -> bool {
     }
 }
 
-fn badge(window: HWND) -> Badge {
+/// The part of its screen a maximized window has.
+pub fn work_of(window: HWND) -> Option<RECT> { space(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) }).map(|s| s.1) }
+
+/// The program of a window, with its folder.
+pub fn program(window: HWND) -> String { let mut p = 0; unsafe { GetWindowThreadProcessId(window, Some(&mut p)); } crate::games::program(p) }
+
+/// All of the screen a window is on.
+pub fn whole_screen(window: HWND) -> Option<RECT> { space(unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) }).map(|s| s.0) }
+
+pub fn badge(window: HWND) -> Badge {
     if class(window) == "CabinetWClass" { return Badge { id: "Microsoft.Windows.Explorer".into(), exe: String::new() } }
     let mut found = Badge::default();
     unsafe {
@@ -345,44 +358,69 @@ pub fn bring(window: isize) {
     }
     // Windows only lets a program change what is in front that was just used, and some apps hold on to it. A key counts as use.
     crate::hotkeys::nudge(None);
-    let first = raise(w);
+    raise(w);
     // Some answer that it worked and stay in front all the same. Then it is tried once more, unless another one was chosen meanwhile.
     static TURN: AtomicU32 = AtomicU32::new(0);
     let turn = TURN.fetch_add(1, Relaxed) + 1;
-    let window = first.0 as isize;
     crate::aside(move || {
-        std::thread::sleep(std::time::Duration::from_millis(140));
         let w = HWND(window as *mut _);
-        let there = unsafe { let f = GetForegroundWindow(); !f.is_invalid() && (f == w || GetWindowThreadProcessId(f, None) == GetWindowThreadProcessId(w, None)) };
-        if there || TURN.load(Relaxed) != turn || !unsafe { IsWindow(w) }.as_bool() { return }
-        crate::hotkeys::nudge(None);
-        unsafe { SwitchToThisWindow(w, true) }
+        for late in [140, 260] {
+            std::thread::sleep(std::time::Duration::from_millis(late));
+            if TURN.load(Relaxed) != turn || !unsafe { IsWindow(w) }.as_bool() { return }
+            let (f, small) = unsafe { (GetForegroundWindow(), IsIconic(w).as_bool()) };
+            let there = !f.is_invalid() && unsafe { f == w || GetWindowThreadProcessId(f, None) == GetWindowThreadProcessId(w, None) };
+            // One that waits for an answer to its question can have the keyboard and do nothing with it. The question gets it then.
+            if there && !small && unsafe { f != w || IsWindowEnabled(w).as_bool() } { return }
+            crate::hotkeys::nudge(None);
+            unsafe {
+                if small { let _ = ShowWindowAsync(w, SW_RESTORE); }
+                let to = asked(w);
+                if !small && SetForegroundWindow(to).as_bool() && GetForegroundWindow() == to { return }
+                if !small { SwitchToThisWindow(to, true) }
+            }
+        }
     });
 }
 
-/// Says which window that was in the end.
-fn raise(w: HWND) -> HWND {
+/// What can be used of an app: the question it asks, or the window itself while it asks nothing.
+fn asked(w: HWND) -> HWND {
     unsafe {
-        // Restores it and then gives it the keyboard, as Alt + Tab does. One that comes to the front while it is still minimized
-        // has nothing that could take the keyboard, and stays without it.
-        if IsIconic(w).as_bool() { SwitchToThisWindow(w, true); return w }
-        // While an app asks something, that question is what can be used and not the window behind it.
-        let asks = GetLastActivePopup(w);
-        let w = if asks != w && IsWindowVisible(asks).as_bool() && IsWindowEnabled(asks).as_bool() { asks } else { w };
-        // The other way also reaches windows that run as administrator.
-        if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true) }
-        w
+        let good = |a: HWND| a != w && IsWindowVisible(a).as_bool() && IsWindowEnabled(a).as_bool();
+        let last = GetLastActivePopup(w);
+        if good(last) { return last }
+        if IsWindowEnabled(w).as_bool() { return w }
+        // Right after it was minimized Windows no longer knows which one was used last.
+        pile().into_iter().map(|a| HWND(a as *mut _)).find(|a| good(*a) && GetAncestor(*a, GA_ROOTOWNER) == w).unwrap_or(w)
     }
 }
 
-/// The window in front right now. What belongs to a window of an app counts as that one.
+fn raise(w: HWND) {
+    unsafe {
+        // Restores it and then gives it the keyboard, as Alt + Tab does. One that comes to the front while it is still minimized
+        // has nothing that could take the keyboard, and stays without it.
+        if IsIconic(w).as_bool() {
+            // While an app asks something its window is switched off, and then it does not listen to the word to come back. Roblox
+            // Studio stayed minimized that way. So it is opened from outside first, and the word only brings it to the front.
+            if !IsWindowEnabled(w).as_bool() { let _ = ShowWindowAsync(w, SW_RESTORE); }
+            return SwitchToThisWindow(w, true);
+        }
+        // While an app asks something, that question is what can be used and not the window behind it.
+        let w = asked(w);
+        // The other way also reaches windows that run as administrator.
+        if !SetForegroundWindow(w).as_bool() { SwitchToThisWindow(w, true) }
+    }
+}
+
+/// The window in front right now. What belongs to a window of an app counts as that one. A minimized one can have the keyboard, but
+/// nobody sees it, so it is not in front.
 pub fn in_front(known: isize) -> isize {
     if !crate::pretended().is_empty() { return known }
     unsafe {
         let f = GetForegroundWindow();
         if f.is_invalid() { return 0 }
         let root = GetAncestor(f, GA_ROOTOWNER);
-        if root.is_invalid() { f.0 as isize } else { root.0 as isize }
+        let root = if root.is_invalid() { f } else { root };
+        if IsIconic(root).as_bool() { 0 } else { root.0 as isize }
     }
 }
 
@@ -556,6 +594,33 @@ pub fn start_guard(windows: Vec<isize>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On the real screen, so only by hand: `WINDOWS=<one>,<other>` go to the front in turns, and the first one from minimized too.
+    #[test]
+    #[ignore]
+    fn real_windows_come_to_the_front() {
+        let Ok(all) = std::env::var("WINDOWS") else { return };
+        let all: Vec<isize> = all.split(',').filter_map(|w| w.parse().ok()).collect();
+        let small = |w: isize| unsafe { IsIconic(HWND(w as *mut _)).as_bool() };
+        let mut bad = 0;
+        for turn in 0..5 {
+            for w in [all[0], all[1]] {
+                let was = small(w);
+                bring(w);
+                let t = std::time::Instant::now();
+                while t.elapsed().as_millis() < 900 && (in_front(0) != w || small(w)) { std::thread::sleep(std::time::Duration::from_millis(5)) }
+                let took = t.elapsed().as_millis();
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let f = unsafe { GetForegroundWindow() };
+                let good = in_front(0) == w && !small(w) && unsafe { IsWindowEnabled(f) }.as_bool();
+                bad += !good as u32;
+                println!("{turn} window {w} minimized before {was}: {} after {took} ms, front {:?}", if good { "there" } else { "NOT THERE" }, f.0);
+            }
+            if turn > 1 { minimize(all[0]); std::thread::sleep(std::time::Duration::from_millis(350)) }
+        }
+        assert_eq!(bad, 0);
+    }
+
 
     /// Only reads: how the windows lie now.
     #[test]

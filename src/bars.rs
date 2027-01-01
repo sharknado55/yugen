@@ -78,7 +78,7 @@ impl App {
     pub fn bars_frame(&mut self, seconds: f32) -> bool {
         let (stale, moved) = (self.bars().any(|b| b.stale), self.bars().any(|b| b.moved));
         for b in self.bars_mut() { b.stale |= stale; b.moved |= moved }
-        self.each_bar(|a| a.bar_frame(seconds))
+        self.each_bar(|a| { let who = a.bar.who; a.ink_tint(who); a.bar_frame(seconds) })
     }
 
     /// All windows that a bar can ever have, for the one who brings the taskbar back.
@@ -96,7 +96,16 @@ impl App {
     pub fn filled(&self) -> bool { self.bars().all(|b| b.ground.fullscreen) }
     pub fn covered(&self) -> bool { self.bars().count() == self.screens.len() && self.bars().all(|b| b.ground.fullscreen || b.ground.maximized) }
 
-    pub fn stand(&mut self, area: RECT, ground: Ground) {
+    /// As covered, or shared by windows in a layout. The wallpaper then only shows in the gaps.
+    pub fn taken(&self) -> bool { self.bars().count() == self.screens.len() && self.bars().all(|b| b.ground.fullscreen || b.ground.full()) }
+
+    /// The layout got its first window on a screen, or lost its last one.
+    pub fn tiles_fill(&mut self) {
+        for (area, ground) in self.bars().map(|b| (b.screen.area, b.ground)).collect::<Vec<_>>() { if ground.tiled != self.tiled_on(area) { self.stand(area, ground) } }
+    }
+
+    pub fn stand(&mut self, area: RECT, mut ground: Ground) {
+        ground.tiled = self.tiled_on(area);
         crate::trace(|| format!("{ground:?}"));
         let games = |a: &App| (a.bars().any(|b| b.ground.game), a.bars().any(|b| b.ground.plays));
         let game = games(self);
@@ -106,6 +115,10 @@ impl App {
         let mut r = RECT::default();
         let front = unsafe { GetWindowRect(GetForegroundWindow(), &mut r) }.is_ok().then(|| self.screen_at((r.left + r.right) / 2, (r.top + r.bottom) / 2).area);
         crate::hotkeys::allow(!self.bars().any(|b| b.ground.fullscreen && Some(b.screen.area) == front));
+        // Nobody tells when what filled the screen is gone and a window of Yugen is the one in use then. The bar would stay away.
+        if self.bars().any(|b| b.ground.fullscreen) && !std::mem::replace(&mut self.doubts, true) {
+            self.after(1000, crate::ui::act(|a| { a.doubts = false; a.look_around() }));
+        }
         if ground == before { return }
         self.isle.stale |= ground.fullscreen != before.fullscreen;
         let now = games(self);

@@ -8,6 +8,7 @@ use crate::gpu::*;
 use crate::index::{self, Picture};
 use crate::motion::*;
 use crate::panel::Page;
+use crate::say::{Kind as Says, Spot as Spot_};
 use crate::signs;
 use crate::status::{self, Ask, Net};
 use crate::behind::seen;
@@ -296,6 +297,8 @@ impl Bar {
 
     pub fn forget_icons(&mut self) { self.icons.clear() }
     /// All windows, the name of one, and the icon of its app.
+    /// Whether an app has a window.
+    pub fn runs(&self, path: &str) -> bool { self.items.iter().any(|i| i.app.path == path && !i.wins.is_empty()) }
     pub fn all(&self) -> Vec<isize> { self.wins.iter().map(|w| w.window).collect() }
     pub fn window_of(&self, window: isize) -> Option<&str> { self.wins.iter().find(|w| w.window == window).map(|w| w.title.as_str()) }
     pub fn icon_of(&self, window: isize) -> Option<&ID2D1Bitmap1> { self.icons.get(&self.items.iter().find(|i| i.wins.contains(&window))?.app.path)?.as_ref() }
@@ -381,12 +384,15 @@ impl App {
     /// Everything of Windows as it was.
     pub fn end_bar(&mut self) {
         crate::hidden::show(None);
-        for b in self.bars_mut() { tasks::release(b.window.0 as isize); b.room.0 = 0 }
+        for b in self.bars_mut() { tasks::release(b.window.0 as isize); (b.room.0, b.ready) = (0, false) }
         self.panel.leave_bar();
-        hotkeys::listen(false);
+        self.hear_keys();
         self.close_start();
         tasks::show_tray(true);
     }
+
+    /// Only while somebody wants them, keys are listened to.
+    pub fn hear_keys(&self) { let o = &self.st.order; hotkeys::bind(std::array::from_fn(|i| o.bind(i))); hotkeys::hear(self.st.bar.on && self.bar.ready, o.keys, o.tiled(), o.tab) }
 
     pub fn guarded(&mut self, yes: bool) {
         if !self.st.bar.on { return }
@@ -396,7 +402,7 @@ impl App {
             return self.open(Page::Settings);
         }
         for b in self.bars_mut() { b.ready = true }
-        hotkeys::listen(true);
+        self.hear_keys();
         hotkeys::switches(self.st.bar.switch);
         self.free_strip();
         self.place_bar();
@@ -583,7 +589,7 @@ impl App {
             Part::Weather => { let id = self.st.widgets.iter().find(|w| w.kind == Kind::Weather).map_or(0, |w| w.id); self.panel.source = source; self.open(Page::City(if self.st.place.is_some() { 0 } else { id })) }
             Part::Chip => index::open("taskmgr.exe"),
             Part::Keys => { tasks::next_language(self.bar.front); self.after(120, act(|a| a.bar.hear_keys())) }
-            Part::Views => index::open("shell:::{3080F90E-D7AD-11D9-BD95-0000947B0257}"),
+            Part::Views => self.toggle_over(),
             Part::Desktop => self.show_desktop(),
             Part::Snip => index::open("ms-screenclip:"),
             Part::Files => index::open("shell:Downloads"),
@@ -856,11 +862,11 @@ impl App {
     pub fn bar_frame(&mut self, seconds: f32) -> bool {
         // It stays while something of it is in use.
         let used = self.bar.over || self.bar.left.is_some_and(|l| l.elapsed() < Duration::from_millis(400)) || self.bar.drag.is_some() || self.bar.peek.up.goal > 0.0 || self.panel.beside_bar() && self.panel.of == self.bar.who || self.start.open && self.start.of == self.bar.who;
-        let shown = self.st.bar.on && self.bar.ready && !self.bar.ground.fullscreen && (!self.st.bar.hides || used);
+        let shown = self.st.bar.on && self.bar.ready && !self.bar.ground.fullscreen && (!self.st.bar.hides || used || self.calm());
         // A height that is still being chosen would move every maximized window along with it.
         if !self.panel.sliding() || self.bar.region == [-1; 5] { (self.bar.high, self.bar.lift) = (self.st.bar.high, self.st.bar.lift) }
         // Over a maximized window it grows to the full width, unless it should stay as it is.
-        let full = self.bar.ground.maximized && self.st.bar.grows;
+        let full = self.bar.ground.full() && self.st.bar.grows;
         if self.bar.tall.goal != full as i32 as f32 {
             self.bar.grown.go(full as i32 as f32);
             self.bar.tall.goal = full as i32 as f32;
@@ -890,7 +896,7 @@ impl App {
             }
             return false;
         }
-        b.mist.goal = if b.ground.covered && !b.ground.maximized && !bends { 1.0 } else { 0.0 };
+        b.mist.goal = if b.ground.covered && !b.ground.full() && !bends { 1.0 } else { 0.0 };
         let mut moving = b.grown.step(seconds) | b.tall.step(seconds) | b.wide.step(seconds) | b.gone.step(seconds) | b.mist.step(seconds) | b.glide.step(seconds) | b.lit.step(seconds) | b.pressed.step(seconds) | b.tip.2.step(seconds);
         for i in &mut b.items { moving |= i.at.step(seconds) | i.grow.step(seconds) }
         for p in b.pieces.values_mut() { moving |= p.off.step(seconds) | p.grow.step(seconds) }
@@ -1203,6 +1209,10 @@ impl App {
             }
             (_, layer) => if let Some(layer) = layer { layer.clear() },
         }
+        crate::say::tell(b.who, 0, origin, s, || zones.iter().zip(&spots).enumerate().map(|(i, (z, spot))| Spot_ { area: z.area, zone: Some(i), is: Some((Says::Button, match spot {
+            Spot::App(n) => { let item = &b.items[*n]; format!("{}{}{}", item.app.name, match item.wins.len() { 0 => String::new(), 1 => ", open".into(), n => format!(", {n} windows") }, if item.wins.contains(&b.front) { ", in front" } else { "" }) }
+            Spot::Of(part) => part.name().into(),
+        }, false)) }).collect());
         // Without a song nobody draws the wave again, so its last picture would stay.
         if wave.is_none() { if let Some(layer) = &mut b.wave { layer.clear() } }
         (b.zones, b.spots) = (zones, spots);
@@ -1277,7 +1287,8 @@ impl App {
         let app = match spot { Some(Spot::App(i)) => self.bar.items.get(i).filter(|i| !i.wins.is_empty()).map(|i| i.app.path.clone()), _ => None };
         let open = self.bar.peek.up.goal > 0.0;
         match app {
-            Some(path) if self.st.bar.previews => self.after(if open { 60 } else { 350 }, act(move |a| if a.bar.peek.turn == turn && a.bar.over && a.panel.closed() && !a.start.open { a.open_peek(&path) })),
+            // While a program works nothing opens under its pointer.
+            Some(path) if self.st.bar.previews && !self.calm() => self.after(if open { 60 } else { 350 }, act(move |a| if a.bar.peek.turn == turn && a.bar.over && a.panel.closed() && !a.start.open { a.open_peek(&path) })),
             _ if open => self.after(260, act(move |a| if a.bar.peek.turn == turn && !a.bar.peek.over { a.close_peek() })),
             // For a bar that hides itself.
             _ => self.after(420, act(|a| if a.st.bar.hides { a.bar.stale = true })),
@@ -1465,10 +1476,12 @@ impl App {
                         if w == *front { p.fill(card, 18.0, white(0.1)) }
                         p.text(title, card.x + 10.0, card.y + 10.0, CARD.0 - 36.0, LABEL, white(1.0), Side::Left, 1);
                     });
+                    ui.p.names(rect(card.right() - 34.0, card.y + 5.0, 28.0, 28.0), Says::Button, &format!("Close {title}"), None);
                     ui.bare(rect(card.right() - 34.0, card.y + 5.0, 28.0, 28.0), signs::CLOSE, act(move |_| tasks::close(w)));
                 }
                 zones = ui.zones;
             });
+            crate::say::tell(Who::Peek, 0, (p.area.x, p.area.y), s, || Spot_::of(&zones));
             p.zones = zones;
         }
         let room = (1.0 - p.drop.left() / (70.0 * s)).clamp(0.0, 1.0);

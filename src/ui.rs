@@ -3,6 +3,7 @@
 use crate::geo::{rect, Rect};
 use crate::gpu::*;
 use crate::motion::{thin, Flow};
+use crate::say::{Kind, What};
 use crate::App;
 use std::rc::Rc;
 
@@ -74,6 +75,7 @@ impl Ui<'_, '_> {
         let accent = self.accent;
         let (x, y) = area.middle();
         self.button(area, area.h / 2.0, act, |p| {
+            p.says(rect(x - 1.0, y - 1.0, 2.0, 2.0), || What::Is { kind: Kind::Switch, name: None, value: None, on: Some(done > 0.5), level: None });
             p.ring(x, y, size / 2.0, SOFT, (size / 12.0).max(2.0));
             if done > 0.01 {
                 p.disc(x, y, size / 2.0 * done, accent);
@@ -104,6 +106,7 @@ impl Ui<'_, '_> {
             let place = rect(inner.x + slot * i as f32, inner.y, slot, inner.h);
             let style = if self.p.gpu.measure(name, LABEL, 999.0, 1).0 > slot - 12.0 { LABEL.size(13.0) } else { LABEL };
             self.button(place, inner.h / 2.0, act, |p| {
+                p.picks(place, i == chosen);
                 p.text(name, place.x, place.y + (place.h - style.high()) / 2.0, place.w, style, if i == chosen { white(1.0) } else { SOFT }, Side::Middle, 1);
             });
         }
@@ -112,6 +115,7 @@ impl Ui<'_, '_> {
     /// The knob of a switch flows from one end to the other, and the colour runs in behind it.
     pub fn switch(&mut self, x: f32, y: f32, flow: &Flow) {
         let area = rect(x, y, 48.0, 28.0);
+        self.p.says(area, || What::Is { kind: Kind::Switch, name: None, value: None, on: Some(flow.goal() > 0.5), level: None });
         let r = 14.0;
         let way = area.w - 2.0 * r;
         self.p.fill(area, r, white(0.2));

@@ -46,7 +46,7 @@ fn listed() -> Vec<String> {
     all
 }
 
-fn program(process: u32) -> String {
+pub fn program(process: u32) -> String {
     unsafe {
         let Ok(p) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) else { return String::new() };
         let mut text = [0u16; 1024];

@@ -1,6 +1,7 @@
 //! Everything that draws: glass with Direct3D, words and shapes with Direct2D, and layers that Windows puts together.
 
 use crate::geo::{path, rect, Rect, Step};
+use crate::say::What;
 use crate::store::{Glass, Icons};
 use crate::wall::Scene;
 use std::{cell::{Cell, RefCell}, collections::HashMap, ffi::c_void, rc::Rc};
@@ -147,6 +148,12 @@ pub struct Body {
 
 /// A picture that is drawn anew each time, to be shown and to be seen through glass.
 pub struct Canvas { pub view: ID3D11ShaderResourceView, pub bitmap: ID2D1Bitmap1, pub size: (u32, u32), to: ID3D11RenderTargetView, whole: ID3D11VertexShader }
+
+/// What mixes two wallpapers, and its numbers, which are the same as in ink.hlsl.
+pub struct Dye { shader: ID3D11PixelShader, whole: ID3D11VertexShader, numbers: ID3D11Buffer }
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Dip { pub size: [f32; 2], pub from: [f32; 2], pub offset: [f32; 2], pub unit: f32, pub far: f32, pub part: f32, pub style: f32, pub mode: f32, pub seed: f32, pub tone: [f32; 4] }
 
 /// Holds words and shapes, but no glass. They are laid over the glass at the end.
 struct Sheet {
@@ -448,6 +455,67 @@ impl Gpu {
         }
     }
 
+    pub fn dye(&self) -> Result<Dye> {
+        let (mut shader, mut whole, mut numbers) = (None, None, None);
+        unsafe {
+            self.device.CreatePixelShader(include_bytes!(concat!(env!("OUT_DIR"), "/ink.cso")), None, Some(&mut shader))?;
+            self.device.CreateVertexShader(include_bytes!(concat!(env!("OUT_DIR"), "/whole.cso")), None, Some(&mut whole))?;
+            self.device.CreateBuffer(&D3D11_BUFFER_DESC { ByteWidth: size_of::<Dip>() as u32, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() }, None, Some(&mut numbers))?;
+        }
+        Ok(Dye { shader: shader.unwrap(), whole: whole.unwrap(), numbers: numbers.unwrap() })
+    }
+
+    /// How large a picture is.
+    pub fn extent(&self, picture: &ID3D11ShaderResourceView) -> (u32, u32) {
+        let mut is = D3D11_TEXTURE2D_DESC::default();
+        if let Ok(t) = unsafe { picture.GetResource() }.and_then(|r| r.cast::<ID3D11Texture2D>()) { unsafe { t.GetDesc(&mut is) } }
+        (is.Width.max(1), is.Height.max(1))
+    }
+
+    fn dip(&self, dye: &Dye, to: &ID3D11RenderTargetView, how: Dip, from: [&Option<ID3D11ShaderResourceView>; 4]) {
+        unsafe {
+            let c = &self.context;
+            c.UpdateSubresource(&dye.numbers, 0, None, &how as *const Dip as *const c_void, 0, 0);
+            c.IASetInputLayout(None);
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetShader(&dye.whole, None);
+            c.GSSetShader(None, None);
+            c.PSSetShader(&dye.shader, None);
+            c.PSSetConstantBuffers(0, Some(&[Some(dye.numbers.clone())]));
+            c.PSSetSamplers(0, Some(&[Some(self.even.clone())]));
+            c.OMSetBlendState(None, None, u32::MAX);
+            c.OMSetDepthStencilState(None, 0);
+            c.OMSetRenderTargets(Some(&[Some(to.clone())]), None);
+            c.RSSetState(None);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: how.offset[0], TopLeftY: how.offset[1], Width: how.size[0], Height: how.size[1], MinDepth: 0.0, MaxDepth: 1.0 }]));
+            c.PSSetShaderResources(0, Some(&from.map(Clone::clone)));
+            c.Draw(3, 0);
+            c.PSSetShaderResources(0, Some(&[None, None, None, None]));
+            c.OMSetRenderTargets(None, None);
+        }
+    }
+
+    /// Mixes two wallpapers on a picture that glass or something else shows.
+    pub fn dip_on(&self, dye: &Dye, canvas: &Canvas, how: Dip, from: [&Option<ID3D11ShaderResourceView>; 4]) { self.dip(dye, &canvas.to, how, from) }
+
+    /// The same for a layer that is as large as all of them.
+    pub fn dip_layer(&self, dye: &Dye, layer: &mut Layer, size: (u32, u32), how: Dip, from: [&Option<ID3D11ShaderResourceView>; 4]) -> Result<()> {
+        unsafe {
+            if layer.surface.is_none() || layer.size != size {
+                let surface = self.desktop.CreateSurface(size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+                layer.visual.SetContent(&surface)?;
+                (layer.surface, layer.size) = (Some(surface), size);
+            }
+            CHANGED.set(true);
+            let surface = layer.surface.as_ref().unwrap();
+            let mut offset = POINT::default();
+            let target: ID3D11Texture2D = surface.BeginDraw(None, &mut offset)?;
+            let done = self.view_of(&target).map(|v| self.dip(dye, &v, Dip { offset: [offset.x as f32, offset.y as f32], ..how }, from));
+            surface.EndDraw()?;
+            done
+        }
+    }
+
     pub fn glow(&self, which: usize, area: RECT) -> Result<crate::glow::Glow> { crate::glow::Glow::new(&self.device, which, &[area]) }
 
     /// Draws the next picture of a wallpaper that moves. [area] is where it lies on the screen.
@@ -652,6 +720,7 @@ impl Gpu {
     pub fn paint(&self, layer: &mut Layer, w: u32, h: u32, at: (f32, f32), scale: f32, scene: &Scene, draw: impl FnOnce(&mut Painter)) -> Result<()> {
         let (w, h) = (w.max(1), h.max(1));
         CHANGED.set(true);
+        crate::say::begin();
         self.turn.set(self.turn.get().wrapping_add(1));
         let kept = layer.kept.take().filter(|k| k.asked.elapsed() < KEEP);
         let sheet = match &kept {
@@ -1063,6 +1132,9 @@ impl Layer {
     pub fn remove(&self, parent: &IDCompositionVisual2) { CHANGED.set(true); unsafe { let _ = parent.RemoveVisual(&self.visual); } }
 }
 
+/// Something was taken away that Windows still shows.
+pub fn changed() { CHANGED.set(true) }
+
 /// The bottom layer of a window.
 pub fn root(gpu: &Gpu, window: HWND) -> Result<(IDCompositionTarget, IDCompositionVisual2)> {
     unsafe {
@@ -1128,6 +1200,24 @@ impl Painter<'_> {
         let mut marks = self.marks.borrow_mut();
         if marks.len() < 96 { marks.push(r) } else { let last = marks.pop().unwrap(); marks.push(crate::drop::union(last, r)) }
     }
+
+    /// Tells whoever reads along what is here, seen or not.
+    pub fn says(&self, r: Rect, what: impl FnOnce() -> What) {
+        if !crate::say::on() { return }
+        let r = self.pixels(r);
+        let (x, y) = r.middle();
+        let seen = !self.mute && self.fade > 0.05 && self.clip.is_none_or(|c| c.has(x, y)) && rect(0.0, 0.0, self.extent.0 as f32, self.extent.1 as f32).has(x, y);
+        crate::say::hear(r, seen, what());
+    }
+
+    /// The same for something whose name is known.
+    pub fn names(&self, r: Rect, kind: crate::say::Kind, name: &str, on: Option<bool>) { self.says(r, || What::Is { kind, name: Some(name.into()), value: None, on, level: None }) }
+
+    /// One of several things to choose from, and whether it is the one.
+    pub fn picks(&self, r: Rect, on: bool) { self.says(r, || What::Is { kind: crate::say::Kind::Choice, name: None, value: None, on: Some(on), level: None }) }
+
+    /// A slider, how far it is and what that means in words.
+    pub fn slides(&self, r: Rect, name: &str, level: f32, text: &str) { self.says(r, || What::Is { kind: crate::say::Kind::Slider, name: Some(name.into()), value: Some(text.into()), on: None, level: Some(level.clamp(0.0, 1.0)) }) }
 
     /// Draws something smaller or larger, around its middle.
     pub fn zoomed(&mut self, around: Rect, by: f32, draw: impl FnOnce(&mut Self)) {
@@ -1402,6 +1492,7 @@ impl Painter<'_> {
     }
 
     pub fn icon(&self, sign: &'static str, x: f32, y: f32, size: f32, c: Color) {
+        self.says(rect(x, y, size, size), || What::Sign(sign));
         if self.mute { return }
         let key = sign.as_ptr() as usize;
         let found = self.gpu.icons.borrow().get(&key).cloned();
@@ -1478,6 +1569,7 @@ impl Painter<'_> {
         unsafe {
             // What is seen should be in the middle, not the room it asks for.
             let x = x + cover.map_or(0.0, |r| m.widthIncludingTrailingWhitespace / 2.0 - r.middle().0);
+            self.says(rect(x + m.left, y + m.top, m.width, m.height), || What::Text(text.into()));
             if !self.mute && m.lineCount > 0 {
                 // Letters may reach out of their line, in some fonts by a lot.
                 let far = style.0 * if self.gpu.plain() { 0.3 } else { 0.8 };
@@ -1517,5 +1609,42 @@ mod tests {
         }
         let blue = tone(rgb(0x3A5CFF, 1.0), 0.5, 0.18);
         assert!(blue.b > blue.r + 0.05);
+    }
+}
+
+#[cfg(test)]
+mod dips {
+    use super::*;
+
+    /// Above a film, the one that mixes two wallpapers has to be see-through exactly where the film is to be seen.
+    #[test]
+    fn a_film_shines_through() -> Result<()> {
+        let gpu = Gpu::new()?;
+        let (dye, canvas) = (gpu.dye()?, gpu.canvas(160, 90)?);
+        let none = [&None, &None, &None, &None];
+        for style in 0..6 {
+            for (part, mode, clear) in [(0.0, 1.0, false), (1.0, 1.0, true), (0.0, 2.0, true), (1.0, 2.0, false)] {
+                let how = Dip { size: [160.0, 90.0], from: [80.0, 45.0], offset: [0.0; 2], unit: 90.0, far: 1.1, part, style: style as f32, mode, seed: 3.0, tone: [1.0, 0.5, 0.2, 1.0] };
+                gpu.dip_on(&dye, &canvas, how, none);
+                let alpha = unsafe {
+                    let from = canvas.view.GetResource()?;
+                    let mut copy = None;
+                    gpu.device.CreateTexture2D(&D3D11_TEXTURE2D_DESC {
+                        Width: 160, Height: 90, MipLevels: 1, ArraySize: 1, Format: DXGI_FORMAT_B8G8R8A8_UNORM, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default()
+                    }, None, Some(&mut copy))?;
+                    let copy: ID3D11Texture2D = copy.unwrap();
+                    gpu.context.CopyResource(&copy, &from);
+                    let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+                    gpu.context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+                    let all: Vec<u8> = (0..90 * 160).map(|i| *(map.pData as *const u8).add(i / 160 * map.RowPitch as usize + i % 160 * 4 + 3)).collect();
+                    gpu.context.Unmap(&copy, 0);
+                    all
+                };
+                let right = if clear { 0 } else { 255 };
+                assert!(alpha.iter().all(|a| *a == right), "style {style}, part {part}, mode {mode}: {} to {}", alpha.iter().min().unwrap(), alpha.iter().max().unwrap());
+            }
+        }
+        Ok(())
     }
 }

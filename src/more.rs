@@ -202,7 +202,10 @@ pub fn calendar(ui: &mut Ui, w: &Widget, fx: &Fx) {
     let (start, days) = ((day::weekday_of(year, month, 1) + 7 - first) % 7, day::length(year, month));
     let top = pad + head + 2.0;
     let rows = (start + days + 6) / 7;
-    let (cw, ch) = ((w.w - 2.0 * pad) / 7.0, (w.h - top - pad + 6.0) / (rows as f32 + 1.0));
+    let (dates, now) = (crate::ical::all(), day::now());
+    // The next appointment gets a line of its own where the days stay large enough.
+    let next = dates.coming(now).filter(|_| w.w >= 220.0 && (w.h - top - pad - 26.0) / (rows as f32 + 1.0) >= 23.0);
+    let (cw, ch) = ((w.w - 2.0 * pad) / 7.0, (w.h - top - pad + 6.0 - if next.is_some() { 32.0 } else { 0.0 }) / (rows as f32 + 1.0));
     let style = LABEL.size((ch * 0.52).clamp(11.0, 19.0));
     for i in 0..7 { ui.p.text(&day::DAYS[((i + first) % 7) as usize][..2], pad + cw * i as f32, top + (ch - style.high()) / 2.0, cw, style.size(style.0 * 0.88), SOFT, Side::Middle, 1); }
     let accent = ui.accent;
@@ -213,7 +216,28 @@ pub fn calendar(ui: &mut Ui, w: &Widget, fx: &Fx) {
         if today { ui.p.disc(x + cw / 2.0, y + ch / 2.0, (cw.min(ch) / 2.0 + 1.0).min(style.0 * 1.05), accent) }
         let past = (year, month, d) < (time.wYear as i32, time.wMonth as i32, time.wDay as i32);
         ui.p.text(&d.to_string(), x, y + (ch - style.high()) / 2.0, cw, if today { Style(style.0, 700.0, style.2, style.3) } else { style }, if today { on(accent) } else { white(if past { 0.5 } else { 0.95 }) }, Side::Middle, 1);
+        if dates.days.contains(&crate::ical::days(year, month, d)) { ui.p.disc(x + cw / 2.0, y + ch / 2.0 + style.0 * 0.78, (style.0 * 0.11).max(1.4), if today { on(accent) } else if past { white(0.45) } else { bright(accent) }) }
     }
+    if let Some(m) = next {
+        let (y, style) = (w.h - pad - 20.0, LABEL.size(14.0));
+        let when = says_when(m, now, w.whole.unwrap_or_else(crate::store::whole_day));
+        let link = m.link.clone();
+        ui.button(rect(pad - 8.0, y - 5.0, w.w - 2.0 * pad + 16.0, 30.0), 12.0, act(move |_| if let Some(l) = &link { crate::index::open(l) }), |p| {
+            p.disc(pad + 4.0, y + 10.0, 3.0, bright(accent));
+            let x = pad + 14.0;
+            let long = p.text(&when, x, y + 10.0 - style.high() / 2.0, w.w - 2.0 * pad, style, SOFT, Side::Left, 1).0 + 8.0;
+            p.text(&m.name, x + long, y + 10.0 - style.high() / 2.0, w.w - pad - x - long, style, white(0.95), Side::Left, 1);
+        });
+    }
+}
+
+/// The day and the time of an appointment in a few words: the time today, and the name of the day before it otherwise.
+pub fn says_when(m: &crate::ical::Meet, now: i64, whole: bool) -> String {
+    let ((y, mo, d, ..), (ty, tm, td, ..)) = (crate::ical::local(m.start.max(now)), crate::ical::local(now));
+    let (at, today) = (crate::ical::days(y, mo, d), crate::ical::days(ty, tm, td));
+    let day = if at == today { String::new() } else if at - today < 7 { day::DAYS[day::weekday_of(y, mo, d) as usize][..3].into() } else { format!("{d} {}", &day::MONTHS[mo as usize - 1][..3]) };
+    if m.whole { return if day.is_empty() { "Today".into() } else { day } }
+    format!("{day} {}", crate::pills::clock(m.start, whole)).trim_start().into()
 }
 
 pub fn note(ui: &mut Ui, w: &Widget, round: f32) {

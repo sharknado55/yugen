@@ -218,7 +218,7 @@ impl App {
             For::Photo(id) => if let Some(w) = self.st.widget_mut(id) { w.picture = file },
             For::Wall => self.set_wall(file),
             For::Font => self.add_font(file),
-            For::Film => { self.moving.said.clear(); self.st.film = file; self.panel.stale = true }
+            For::Film => { self.set_film(file); self.panel.stale = true }
             For::Export(name) => {
                 let Some(s) = self.sets.list.iter().find(|s| s.name == name) else { return };
                 let done = s.file().and_then(|w| fs::read(w).ok()).and_then(|wall| put(Path::new(&file), &s.pack(&wall)).ok());
@@ -255,8 +255,10 @@ impl App {
 
     /// Changes the wallpaper of Windows. Only ever after somebody clicked on one.
     pub fn set_wall(&mut self, file: String) {
-        self.st.film.clear();
         let before = current();
+        // What it looks like now is needed for the way there.
+        let flows = (before != file || !self.st.film.is_empty()) && self.ink_goes(crate::ink::Goal::Picture(Some(file.clone())));
+        self.st.film.clear();
         let mine = State::folder().join("wallpapers");
         // The one from before stays at hand.
         if !Path::new(&before).starts_with(&mine) && !Path::new(&before).starts_with(State::old()) && !Path::new(&before).starts_with(folder()) && before != file {
@@ -269,6 +271,10 @@ impl App {
                 self.sets.pictures.remove(&format!("wall:{YOURS}"));
             }
         }
+        if !flows { self.wall_goes(file) }
+    }
+
+    pub fn wall_goes(&mut self, file: String) {
         if !pretended().is_empty() {
             *wall::INSTEAD.lock().unwrap() = Some(file);
             return self.read_wallpaper();
@@ -279,6 +285,16 @@ impl App {
             }
         });
     }
+
+    /// A film or one of the wallpapers that move by themselves.
+    pub fn set_film(&mut self, file: String) {
+        self.moving.said.clear();
+        if self.st.film != file { self.ink_goes(crate::ink::Goal::Film); }
+        self.st.film = file;
+    }
+
+    /// Back to the wallpaper of Windows.
+    pub fn film_ends(&mut self) { self.ink_goes(crate::ink::Goal::Picture(None)); self.st.film.clear() }
 
     pub fn use_wall(&mut self, name: &str) { if let Some(file) = own(name) { self.set_wall(file.display().to_string()) } }
 
@@ -367,7 +383,7 @@ impl App {
         self.bar.arranged();
         if self.st.snap { self.tidy() }
         if let Some(file) = file { self.set_wall(file.display().to_string()) }
-        if let Some(film) = film { self.moving.said.clear(); self.st.film = film }
+        if let Some(film) = film { self.set_film(film) }
         let name = new.name;
         self.sets_read();
         self.sets_show(if name == BEFORE { BEFORE } else { &name });

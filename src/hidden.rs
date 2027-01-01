@@ -74,7 +74,7 @@ fn size_of(w: HWND) -> Option<(i32, i32)> {
 pub fn size() -> Option<(i32, i32)> {
     if !crate::pretended().is_empty() { return pretend().is_none().then_some((92, 84)) }
     match icons() {
-        Some((n, w, h)) if n > 0 => old().and_then(size_of).or_else(|| Some(room(n, w, h))),
+        Some((n, w, h)) if n > 0 => Some(old().and_then(size_of).map_or_else(|| room(n, w, h), |now| fit(now, n, w, h))),
         _ => { let w = new()?; let now = if seen(w) { size_of(w) } else { None }; now.or(Some((NEW.0.load(Relaxed), NEW.1.load(Relaxed))).filter(|s| s.0 > 0)) }
     }
 }
@@ -93,6 +93,29 @@ pub fn laid() -> bool {
 fn room(n: i32, w: i32, h: i32) -> (i32, i32) {
     let across = (1..).find(|c| c * c >= n).unwrap_or(1);
     (across * w + 12, (n + across - 1) / across * h + 4)
+}
+
+/// The size its list should have for so many icons. Explorer only thinks about that when it opens the list itself, so icons that came
+/// since then would lie below its end.
+fn fit(now: (i32, i32), n: i32, w: i32, h: i32) -> (i32, i32) {
+    let (across, down) = ((now.0 / w).max(1), (now.1 / h).max(1));
+    if across * down >= n && across * (down - 1) < n { return now }
+    let across = (1..).find(|c| c * c >= n).unwrap_or(1);
+    (across * w + now.0 % w, (n + across - 1) / across * h + now.1 % h)
+}
+
+/// Gives the list and the toolbar in it that size.
+fn grow(list: HWND, bar: HWND, (n, w, h): (i32, i32, i32)) {
+    let (Some(now), Some(inner)) = (size_of(list), size_of(bar)) else { return };
+    let to = fit(now, n, w, h);
+    if to == now { return }
+    const TB_AUTOSIZE: u32 = WM_USER + 33;
+    unsafe {
+        let _ = SetWindowPos(list, None, 0, 0, to.0, to.1, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = SetWindowPos(bar, None, 0, 0, inner.0 + to.0 - now.0, inner.1 + to.1 - now.1, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    // The icons are put into rows again.
+    ask(bar, TB_AUTOSIZE);
 }
 
 fn ask(window: HWND, what: u32) -> Option<isize> {
@@ -299,6 +322,7 @@ pub fn show(at: Option<(i32, i32)>) {
         match at {
             Some((x, y)) => {
                 let Some(w) = (if first { old() } else { new() }) else { return };
+                if let (true, Some(bar), Some(icons)) = (first, bar(), icons()) { grow(w, bar, icons) }
                 let _ = SetWindowPos(w, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
                 let _ = SetForegroundWindow(w);
             }
@@ -346,6 +370,36 @@ mod tests {
         assert_eq!(arrowlike("SystemTray.NormalButton", "SystemTrayIcon", "Ausgeblendete Symbole einblenden"), 2);
         assert_eq!(arrowlike("SystemTray.NormalButton", "NotifyItemIcon", "Overflow, a game"), 0);
         assert_eq!(arrowlike("Taskbar.TaskListButton", "Appid: x", "hidden icon"), 0);
+    }
+
+    /// Icons that came after Explorer opened its list the last time get a row too.
+    #[test]
+    fn the_list_has_room_for_every_icon() {
+        assert_eq!(fit((120, 80), 9, 40, 40), (120, 120));
+        assert_eq!(fit((120, 80), 6, 40, 40), (120, 80));
+        assert_eq!(fit((120, 80), 10, 40, 40), (160, 120));
+        assert_eq!(fit((132, 124), 4, 40, 40), (92, 84));
+        use windows::Win32::UI::Controls::*;
+        unsafe {
+            let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_BAR_CLASSES });
+            let home = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, -20000, 0, 120, 80, None, None, None, None).unwrap();
+            // With the style that the one of Explorer has.
+            let bar = CreateWindowExW(WINDOW_EX_STYLE(0), w!("ToolbarWindow32"), None, WINDOW_STYLE(0x56008B4D), 0, 0, 120, 80, home, None, None, None).unwrap();
+            SendMessageW(bar, TB_BUTTONSTRUCTSIZE, WPARAM(std::mem::size_of::<TBBUTTON>()), LPARAM(0));
+            SendMessageW(bar, TB_SETBUTTONSIZE, WPARAM(0), LPARAM(40 << 16 | 40));
+            for i in 0..10 {
+                let b = TBBUTTON { iBitmap: I_IMAGENONE, idCommand: i, fsState: TBSTATE_ENABLED as u8, ..Default::default() };
+                SendMessageW(bar, TB_ADDBUTTONSW, WPARAM(1), LPARAM(&b as *const _ as isize));
+            }
+            let size = ask(bar, TB_GETBUTTONSIZE).unwrap();
+            let (w, h) = ((size & 0xFFFF) as i32, (size >> 16) as i32);
+            grow(home, bar, (10, w, h));
+            let (list, mut last) = (size_of(home).unwrap(), RECT::default());
+            SendMessageW(bar, TB_GETITEMRECT, WPARAM(9), LPARAM(&mut last as *mut _ as isize));
+            assert!(last.right <= list.0 && last.bottom <= list.1, "{last:?} in {list:?}");
+            assert_eq!(size_of(bar), Some(list));
+            let _ = DestroyWindow(home);
+        }
     }
 
     /// A toolbar in a hidden window, as in the hidden taskbar: its buttons are read and pressed from outside.

@@ -61,9 +61,8 @@ pub struct Switch {
     pub stale: bool,
 }
 
-/// Lays pictures of these shapes in rows that are no wider than [wide], as high as they can be with all of them in [high]. Gives back the size of it all.
-fn lay(shapes: &[f32], wide: f32, high: f32) -> (Vec<Rect>, f32, f32) {
-    let mut tall = HIGH;
+/// Lays pictures of these shapes in rows that are no wider than [wide], as high as [tall] allows and with all of them in [high]. Above each one [head] stays free. Gives back the size of it all.
+pub fn lay(shapes: &[f32], wide: f32, high: f32, mut tall: f32, head: f32) -> (Vec<Rect>, f32, f32) {
     loop {
         let widths: Vec<f32> = shapes.iter().map(|s| (s * tall).clamp(tall * 0.62, tall * 2.0)).collect();
         let mut rows: Vec<Vec<usize>> = vec![Vec::new()];
@@ -75,13 +74,13 @@ fn lay(shapes: &[f32], wide: f32, high: f32) -> (Vec<Rect>, f32, f32) {
         }
         let long = |row: &Vec<usize>| row.iter().map(|i| widths[*i] + GAP).sum::<f32>() - GAP;
         let whole = rows.iter().map(long).fold(0.0, f32::max);
-        let step = HEAD + tall + GAP;
+        let step = head + tall + GAP;
         let deep = rows.len() as f32 * step - GAP + 2.0 * PAD;
         if deep > high && tall > 54.0 { tall *= 0.9; continue }
         let mut spots = vec![Rect::default(); shapes.len()];
         for (n, row) in rows.iter().enumerate() {
             let mut x = PAD + (whole - long(row)) / 2.0;
-            for i in row { spots[*i] = rect(x, PAD + n as f32 * step + HEAD, widths[*i], tall); x += widths[*i] + GAP }
+            for i in row { spots[*i] = rect(x, PAD + n as f32 * step + head, widths[*i], tall); x += widths[*i] + GAP }
         }
         return (spots, whole + 2.0 * PAD, deep);
     }
@@ -189,7 +188,7 @@ impl App {
             shapes.push(shape);
         }
         let (ww, wh) = ((work.right - work.left) as f32, (work.bottom - work.top) as f32);
-        let (spots, w, h) = lay(&shapes, ww / scale * 0.88, wh / scale * 0.86);
+        let (spots, w, h) = lay(&shapes, ww / scale * 0.88, wh / scale * 0.86, HIGH, HEAD);
         let (w, h) = ((w * scale).round(), (h * scale).round());
         s.area = rect((work.left as f32 + (ww - w) / 2.0).round(), (work.top as f32 + (wh - h) / 2.0).round(), w, h);
         // The one in front stands first, so the next one is where Alt + Tab leads. From the desktop it leads to the first.
@@ -329,10 +328,12 @@ impl App {
                         let big = spot.h * 0.36;
                         if let Some(i) = icon { p.glyph(i, rect(spot.middle().0 - big / 2.0, spot.middle().1 - big / 2.0, big, big)) }
                     });
+                    ui.p.names(rect(head.right() - 24.0, head.y - 1.0, 26.0, 26.0), crate::say::Kind::Button, &format!("Close {}", win.unwrap_or("")), None);
                     ui.bare(rect(head.right() - 24.0, head.y - 1.0, 26.0, 26.0), signs::CLOSE, act(move |a| a.switch_shut(w)));
                 }
                 zones = ui.zones;
             });
+            crate::say::tell(Who::Switch, 0, (s.area.x, s.area.y), k, || crate::say::Spot::of(&zones));
             s.zones = zones;
         }
         let room = (1.0 - s.drop.left() / (110.0 * k)).clamp(0.0, 1.0);
@@ -361,7 +362,7 @@ mod tests {
     fn pictures_never_lie_on_each_other_or_outside() {
         for n in [1, 3, 9, 30] {
             let shapes: Vec<f32> = (0..n).map(|i| [1.78, 0.5, 1.3, 4.0][i % 4]).collect();
-            let (spots, w, h) = lay(&shapes, 1600.0, 800.0);
+            let (spots, w, h) = lay(&shapes, 1600.0, 800.0, HIGH, HEAD);
             assert!(w <= 1601.0 && h <= 801.0, "{n}: {w} {h}");
             for (i, a) in spots.iter().enumerate() {
                 assert!(a.x >= PAD - 0.1 && a.right() <= w - PAD + 0.1 && a.bottom() <= h - PAD + 0.1);

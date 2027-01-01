@@ -11,7 +11,7 @@ use crate::signs;
 use crate::store::{State, ENGINES};
 use crate::start::START;
 use crate::ui::act;
-use crate::{weather, App, Mouse};
+use crate::{weather, App, Mouse, Who};
 use std::{collections::HashMap, time::{Duration, Instant}};
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, POINT};
@@ -35,6 +35,8 @@ pub enum Hit {
     Address(String),
     Web(String),
     Settings,
+    /// Some apps, each in its place.
+    Scene(String),
 }
 
 /// A row that comes, moves to another place or goes.
@@ -64,7 +66,7 @@ pub struct Find {
     area: Rect,
     scale: f32,
     from: (f32, f32),
-    field: Field,
+    pub field: Field,
     pub apps: Vec<index::App>,
     files: Vec<File>,
     hits: Vec<Hit>,
@@ -82,6 +84,8 @@ pub struct Find {
     turn: u32,
     mouse: (f32, f32),
     pub blink: (bool, Instant),
+    /// What was clicked with the right button.
+    pub asked: Option<Hit>,
     pub stale: bool,
     fresh: bool,
 }
@@ -92,7 +96,7 @@ impl Find {
     pub fn new(gpu: &Gpu, window: HWND) -> Result<Find> {
         let mut find = Find {
             window, target: None, top: None, back: None, glass: None, drop: Drop::new(), home: Rect::default(), source: None, stage: Stage::default(), front: None, open: false, up: Spring::new(0.0, SWIFT), area: Rect::default(), scale: 1.0, from: (0.0, 0.0), field: Field::default(),
-            apps: Vec::new(), files: Vec::new(), hits: Vec::new(), chosen: 0, lines: Vec::new(), pill: Drop::new(), beat: Spring::new(0.0, (0.36, 420.0)), bead: Spring::new(0.0, (0.5, 210.0)), bead_x: 0.0, landed: true, icons: HashMap::new(), turn: 0, mouse: (-1.0, -1.0), blink: (true, Instant::now()), stale: false, fresh: false,
+            apps: Vec::new(), files: Vec::new(), hits: Vec::new(), chosen: 0, lines: Vec::new(), pill: Drop::new(), beat: Spring::new(0.0, (0.36, 420.0)), bead: Spring::new(0.0, (0.5, 210.0)), bead_x: 0.0, landed: true, icons: HashMap::new(), turn: 0, mouse: (-1.0, -1.0), asked: None, blink: (true, Instant::now()), stale: false, fresh: false,
         };
         find.attach(gpu)?;
         Ok(find)
@@ -146,7 +150,7 @@ impl Find {
 }
 
 /// How well a name fits what was typed. Nothing means not at all.
-fn fits(name: &str, typed: &str) -> Option<i32> {
+pub fn fits(name: &str, typed: &str) -> Option<i32> {
     let name = name.to_lowercase();
     if name == typed { return Some(50) }
     if name.starts_with(typed) { return Some(40) }
@@ -184,6 +188,7 @@ pub fn gather(st: &State, apps: &[index::App], files: &[File], raw: &str, room: 
     fitting.sort_by_key(|a| (std::cmp::Reverse(a.0), a.1.name.chars().count()));
     let mut hits: Vec<Hit> = address(raw).map(Hit::Address).into_iter().collect();
     hits.extend(fitting.into_iter().take(5).map(|a| Hit::App(a.1.clone())));
+    hits.extend(st.scenes.iter().filter(|s| fits(&s.name, &typed).is_some() || fits("scene", &typed).is_some()).take(3).map(|s| Hit::Scene(s.name.clone())));
     if fits("Yugen settings", &typed).is_some() { hits.push(Hit::Settings) }
     // Files of the last letters stay until the answer to the new ones is there.
     let words: Vec<&str> = typed.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
@@ -221,6 +226,7 @@ impl Hit {
             }
             Hit::Address(a) => { sign(signs::GLOBE); (a.split_once("://").map_or(a.as_str(), |p| p.1).into(), "Open website".into()) }
             Hit::Web(words) => { sign(signs::GLOBE); (words.clone(), ENGINES[seen.engine.min(ENGINES.len() - 1)].0.into()) }
+            Hit::Scene(name) => { sign(signs::LAYOUT); (name.clone(), "Open scene".into()) }
             Hit::Settings => { sign(signs::SETTINGS); ("Yugen settings".into(), String::new()) }
         };
         let part = if more.is_empty() { room } else { room * 0.68 };
@@ -361,6 +367,22 @@ impl App {
         self.follow(hit);
     }
 
+    /// What else can be done with a row, in a small menu at that place.
+    fn ask_hit(&mut self, i: usize, x: f32, y: f32) {
+        let Some(hit) = self.find.hits.get(i).filter(|h| h.path().is_some()).cloned() else { return };
+        self.find.asked = Some(hit);
+        self.open_at(Page::Hit, x as i32, y as i32);
+    }
+
+    /// Closes the search when another window came to the front. Its own menu does not count, see [App::start_gone].
+    pub fn find_gone(&mut self) {
+        if !self.find.open || !crate::pretended().is_empty() { return }
+        self.after(60, act(|a| {
+            let front = unsafe { GetForegroundWindow() };
+            if a.find.open && front != a.find.window && a.panel.shown() != Some(Page::Hit) { a.close_find() }
+        }));
+    }
+
     /// Opens what was found.
     pub fn follow(&mut self, hit: Hit) {
         match hit {
@@ -368,6 +390,7 @@ impl App {
             Hit::File(f) => index::open(&f.path),
             Hit::Address(a) => index::open(&a),
             Hit::Web(words) => index::open(&format!("{}{}", ENGINES[self.st.engine.min(ENGINES.len() - 1)].1, weather::encode(&words))),
+            Hit::Scene(name) => self.scene_open(&name),
             Hit::Settings => self.open(Page::Settings),
         }
     }
@@ -392,6 +415,7 @@ impl App {
                 } else if let Some(i) = over { f.choose(i) } else { self.close_find() }
             }
             Mouse::Up => if let Some(i) = over.filter(|i| *i == f.chosen) { self.run_hit(i) },
+            Mouse::Right => if let Some(i) = over { f.choose(i); let (x, y) = (f.area.x + f.mouse.0, f.area.y + f.mouse.1); self.ask_hit(i, x, y) },
             _ => {}
         }
     }
@@ -411,6 +435,7 @@ impl App {
         match key {
             VK_ESCAPE => self.close_find(),
             VK_RETURN => self.run_hit(self.find.chosen),
+            VK_APPS => { let r = self.find.on_screen(self.find.row(self.find.chosen)); self.ask_hit(self.find.chosen, r.x + r.w * 0.3, r.bottom()) }
             VK_UP | VK_DOWN | VK_TAB if n > 0 => {
                 let back = key == VK_UP || key == VK_TAB && shift;
                 let now = self.find.chosen;
@@ -508,6 +533,7 @@ impl App {
                         p.back(before);
                     }
                 });
+                crate::say::tell(Who::Find, 0, at, f.scale, || std::iter::once(rect(EDGE, EDGE, WIDE, BAR)).chain((0..f.hits.len()).map(|i| rect(EDGE, EDGE + BAR + GAP + ROW * i as f32, WIDE, ROW))).map(|area| crate::say::Spot { area, zone: None, is: None }).collect());
             }
         }
         if let (Some(back), Some(front)) = (&f.back, &f.front) {

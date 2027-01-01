@@ -41,6 +41,10 @@ impl Moving {
     pub fn new(window: HWND) -> Moving { Moving { window, ..Default::default() } }
     /// The pictures of a film, or of the wallpaper of another program, are in the glass.
     pub fn film_plays(&self) -> bool { self.begun || self.followed }
+    /// There is no film, and the wallpaper is in the glass.
+    pub fn still(&self) -> bool { self.asked.is_none() }
+    /// The glass shows a wallpaper again, so nothing of the film has to be replaced when it stops.
+    pub fn forget(&mut self) { (self.begun, self.left, self.pictures) = (false, false, None) }
 }
 
 /// What a pane of glass shows: the programs behind it, or the wallpaper where there are none.
@@ -52,6 +56,8 @@ impl App {
 
     /// Starts, stops and holds the film, whatever the settings and the windows ask for.
     pub fn roll(&mut self) {
+        // First the old one is laid over it.
+        if self.ink.holds { return }
         let look = &self.st.look;
         let all = desk::whole(&self.screens);
         // Two of them at once would only cost twice, and this one would cover the other.
@@ -89,7 +95,7 @@ impl App {
             }
         }
         // Nobody sees much of it behind a large window, and on the battery it would only cost time.
-        let rests = self.moving.asked.is_some() && (self.filled() || self.games() || self.st.film_rests && self.covered() || self.moving.dark || self.st.film_saves && self.status.battery.is_some_and(|b| !b.1));
+        let rests = self.moving.asked.is_some() && (self.filled() || self.games() || self.st.film_rests && self.taken() || self.moving.dark || self.st.film_saves && self.status.battery.is_some_and(|b| !b.1));
         if rests != self.moving.rests { self.moving.rests = rests; live::order(live::Do::Rest(rests)) }
     }
 
@@ -144,6 +150,9 @@ impl App {
     fn film_moves(&mut self, turn: usize, soft: Option<Soft>) {
         let clear = self.st.clear();
         self.moving.left = true;
+        if let Some(s) = &soft { { let a = desk::whole(&self.screens); self.tiles.film(rect(a.left as f32, a.top as f32, (a.right - a.left) as f32, (a.bottom - a.top) as f32), s) } }
+        let now = self.moving.pictures.as_ref().filter(|_| clear).map(|p| p[turn].clone());
+        if self.ink.mixes() { self.moving.begun |= soft.is_some(); return self.ink_films(now, soft) }
         // It may be there before the wallpaper was read, which is not needed any more then. Until now nobody knew how large it is.
         let all = desk::whole(&self.screens);
         self.scene.area = rect(all.left as f32, all.top as f32, (all.right - all.left) as f32, (all.bottom - all.top) as f32);
@@ -164,7 +173,7 @@ impl App {
     }
 
     /// The wallpaper in the glass is another one now.
-    fn scene_moves(&mut self) {
+    pub fn scene_moves(&mut self) {
         self.desk.lights();
         // Where programs lie behind the glass, the film is seen between them already.
         let App { bar, more, behind, .. } = self;
@@ -184,7 +193,7 @@ impl App {
         let look = &self.st.look;
         let mut spots = Vec::new();
         let sees = !self.games() && eyes::SEES.load(Relaxed) && !self.moving.dark;
-        if self.moving.guest && sees && !self.filled() && !(self.st.film_rests && self.covered()) { spots.push(Spot { who: Who::Desk, area: desk::whole(&self.screens) }) }
+        if self.moving.guest && sees && !self.filled() && !(self.st.film_rests && self.taken()) { spots.push(Spot { who: Who::Desk, area: desk::whole(&self.screens) }) }
         if look.through && !matches!(look.glass, Glass::Plain | Glass::Material) && !self.filled() && sees {
             let s = self.bar.screen.scale;
             let more = AROUND * s;

@@ -50,6 +50,32 @@ pub fn open(target: &str) {
     });
 }
 
+/// Starts a program as administrator. Windows asks whether that may be.
+pub fn elevated(program: &str) {
+    if !crate::pretended().is_empty() { let _ = std::fs::write(crate::store::State::folder().join("opened.txt"), format!("as administrator {program}")); return }
+    let program = program.to_string();
+    shell(move || unsafe {
+        let program = wide(&program);
+        ShellExecuteW(None, windows::core::w!("runas"), pcw(&program), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    });
+}
+
+/// Opens the folder something lies in, with that chosen.
+pub fn place(file: &str) {
+    if !crate::pretended().is_empty() { let _ = std::fs::write(crate::store::State::folder().join("opened.txt"), format!("the place of {file}")); return }
+    let file = file.to_string();
+    shell(move || unsafe {
+        let file = wide(&file);
+        let mut id = std::ptr::null_mut();
+        if SHParseDisplayName(pcw(&file), None, &mut id, 0, None).is_err() || id.is_null() { return }
+        let _ = SHOpenFolderAndSelectItems(id, None, 0);
+        CoTaskMemFree(Some(id as *const _));
+    });
+}
+
+/// Whether Windows can start this file as administrator.
+pub fn starts(file: &str) -> bool { file.rsplit_once('.').is_some_and(|f| ["exe", "bat", "cmd", "msc", "lnk"].iter().any(|e| f.1.eq_ignore_ascii_case(e))) }
+
 /// Puts all windows away, or gives back what was put away last.
 pub fn desktop(show: bool) {
     if !crate::pretended().is_empty() { return }

@@ -44,6 +44,8 @@ pub struct Cover { pub picture: Picture, pub mix: Picture, pub tone: u32 }
 
 pub enum Ask {
     Look,
+    /// The name or the cover is another one.
+    About,
     /// Only how far it is.
     Time,
     /// Everything, with the cover once more.
@@ -97,8 +99,9 @@ fn work(questions: mpsc::Receiver<Ask>) -> Result<()> {
     let manager = Manager::RequestAsync()?.get()?;
     manager.CurrentSessionChanged(&TypedEventHandler::new(|_, _| { ask(Ask::Look); Ok(()) }))?;
     let mut session: Option<(Session, String)> = None;
-    // The cover is only read once for each song.
+    // The cover is only read when something about the song is new, and only shown when it is another one.
     let mut covered = Song::default();
+    let (mut shown, mut tries) = (0, 0);
     let mut last = Song::default();
     while let Ok(ask_) = questions.recv() {
         let now = manager.GetCurrentSession().ok();
@@ -106,15 +109,16 @@ fn work(questions: mpsc::Receiver<Ask>) -> Result<()> {
         match now {
             None => session = None,
             Some(now) => if session.as_ref().map_or(true, |s| s.1 != name || s.0 != now) {
-                let _ = now.MediaPropertiesChanged(&TypedEventHandler::new(|_, _| { ask(Ask::Look); Ok(()) }));
+                let _ = now.MediaPropertiesChanged(&TypedEventHandler::new(|_, _| { ask(Ask::About); Ok(()) }));
                 let _ = now.TimelinePropertiesChanged(&TypedEventHandler::new(|_, _| { ask(Ask::Time); Ok(()) }));
                 let _ = now.PlaybackInfoChanged(&TypedEventHandler::new(|_, _| { ask(Ask::Look); Ok(()) }));
                 session = Some((now, name));
             },
         }
         let Some((s, name)) = &session else { covered = Song::default(); send(Mail::Song(None, None)); continue };
+        let about_it = matches!(ask_, Ask::About);
         match ask_ {
-            Ask::Look => {}
+            Ask::Look | Ask::About => {}
             Ask::Time => { if !last.title.is_empty() { last.time = time(s); send(Mail::Song(Some(last.clone()), None)) } continue }
             Ask::Fresh => covered = Song::default(),
             Ask::Seek(to) => { let _ = s.TryChangePlaybackPositionAsync(to * 10_000); continue }
@@ -132,23 +136,45 @@ fn work(questions: mpsc::Receiver<Ask>) -> Result<()> {
         };
         if song.title.is_empty() { send(Mail::Song(None, None)); continue }
         let same = (&song.title, &song.artist) == (&covered.title, &covered.artist);
-        let cover = if same { None } else { Some(cover(&about).ok().map(|p| dress(p, name.to_lowercase().contains("spotify")))) };
-        // Some players send the cover a little later than the name.
-        if !matches!(cover, Some(None)) { covered = song.clone() }
+        let spotify = name.to_lowercase().contains("spotify");
+        let found = if same && !about_it { None } else { Some(cover(&about).ok().filter(|(_, p)| spotify || !badge(p))) };
+        let cover = match found {
+            // Browsers send their own icon with the name, and the cover of the last song or the right one a little later.
+            Some(None) => {
+                if (&song.title, &song.artist) != (&last.title, &last.artist) { tries = 0 }
+                if !same && tries < 5 { tries += 1; crate::aside(|| { std::thread::sleep(std::time::Duration::from_millis(1200)); ask(Ask::Look) }) }
+                // One that was there already stays.
+                if same { None } else { Some(None) }
+            }
+            Some(Some((mark, _))) if same && mark == shown => None,
+            Some(Some((mark, p))) => { (shown, covered) = (mark, song.clone()); Some(Some(dress(p, spotify))) }
+            None => None,
+        };
         last = song.clone();
         send(Mail::Song(Some(song), cover));
     }
     Ok(())
 }
 
-fn cover(about: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Result<Picture> {
+/// The picture that came with a song, and a number that is another one for another picture.
+fn cover(about: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties) -> Result<(u64, Picture)> {
     let stream = about.Thumbnail()?.OpenReadAsync()?.get()?;
     let size = stream.Size()?.min(8 << 20) as u32;
     let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
     reader.LoadAsync(size)?.get()?;
     let mut bytes = vec![0u8; reader.UnconsumedBufferLength()? as usize];
     reader.ReadBytes(&mut bytes)?;
-    crate::wall::load(crate::wall::From::Bytes(&bytes), 320)
+    let mut mark = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(&bytes, &mut mark);
+    Ok((std::hash::Hasher::finish(&mark), crate::wall::load(crate::wall::From::Bytes(&bytes), 320)?))
+}
+
+/// Whether this is the icon of a program instead of a cover. Icons are cut out, so nothing is in their corners. A cover fills all
+/// of its picture, or has round corners at most.
+fn badge((w, h, pixels): &Picture) -> bool {
+    let empty = |x: u32, y: u32| pixels[((y * w + x) * 4 + 3) as usize] < 24;
+    let corners = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)].iter().all(|c| empty(c.0, c.1));
+    corners && pixels.chunks_exact(4).filter(|p| p[3] < 24).count() * 12 > (w * h) as usize
 }
 
 /// How far the song is, as the player last told.
@@ -245,6 +271,24 @@ mod tests {
         assert_eq!((cut.0, cut.1, cut.2.len()), (234, 234, 234 * 234 * 4));
         assert!(cut.2.chunks(4).all(|c| c[1] == 200));
         assert_eq!(bare(card(false)).0, 300);
+    }
+
+    #[test]
+    fn the_icon_of_a_browser_is_no_cover() {
+        let cut = |full: &dyn Fn(f32, f32) -> bool| -> Picture { (64, 64, (0..64 * 64).flat_map(|i| [90, 90, 90, if full((i % 64) as f32 - 31.5, (i / 64) as f32 - 31.5) { 255 } else { 0 }]).collect()) };
+        assert!(badge(&cut(&|x, y| x.hypot(y) < 32.0)));
+        assert!(!badge(&cut(&|_, _| true)));
+        // A cover with round corners.
+        assert!(!badge(&cut(&|x, y| (x.abs() - 20.0).max(0.0).hypot((y.abs() - 20.0).max(0.0)) < 12.0)));
+    }
+
+    /// What plays on this PC right now. Only looks, and says nothing about the song itself.
+    #[test]
+    #[ignore]
+    fn what_plays_now() {
+        let about = Manager::RequestAsync().unwrap().get().unwrap().GetCurrentSession().unwrap();
+        let p = cover(&about.TryGetMediaPropertiesAsync().unwrap().get().unwrap()).unwrap();
+        println!("{} {}x{} badge {}", about.SourceAppUserModelId().unwrap(), p.1.0, p.1.1, badge(&p.1));
     }
 
     #[test]

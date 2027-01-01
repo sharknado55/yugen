@@ -2,19 +2,20 @@
 
 use crate::gpu::{pcw, wide};
 use crate::pretended;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::{fs, path::{Path, PathBuf}, time::{Duration, Instant}};
 use windows::core::{w, Interface, GUID, HSTRING};
 use windows::Win32::Foundation::*;
-use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_ALL, STGM};
+use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM};
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::Win32::System::Threading::{OpenMutexW, OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT};
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, PostMessageW, WM_ENDSESSION};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_ENDSESSION};
 
 /// Where everything goes. While trying things out that is a folder and a key of their own.
 struct Places { folder: PathBuf, menu: PathBuf, desktop: PathBuf, key: String, run: String }
 
-fn known(id: &GUID) -> PathBuf {
+pub fn known(id: &GUID) -> PathBuf {
     unsafe {
         let Ok(p) = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) else { return PathBuf::new() };
         let text = p.to_string().unwrap_or_default();
@@ -36,6 +37,9 @@ fn places() -> Places {
 
 /// The program once it is installed.
 pub fn program() -> PathBuf { places().folder.join("yugen.exe") }
+
+/// Whether this copy is the installed one.
+pub fn here() -> bool { std::env::current_exe().is_ok_and(|me| me.as_os_str().eq_ignore_ascii_case(program().as_os_str())) }
 
 /// The version that is there, if there is one.
 pub fn there() -> Option<String> { if program().exists() { read(&places().key, "DisplayVersion") } else { None } }
@@ -85,7 +89,8 @@ fn running() -> bool { unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w
 
 /// Asks a Yugen that runs to quit, which also brings the taskbar back, and waits until it has.
 fn quiet() -> Result<(), String> {
-    if !pretended().is_empty() || !running() { return Ok(()) }
+    if !pretended().is_empty() { return end(OLD.load(Relaxed)) }
+    if !running() { return Ok(()) }
     unsafe extern "system" fn each(window: HWND, _: LPARAM) -> BOOL {
         if crate::tasks::class(window) == "Yugen" { let _ = PostMessageW(window, WM_ENDSESSION, WPARAM(1), LPARAM(0)); }
         true.into()
@@ -97,6 +102,42 @@ fn quiet() -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+/// The Yugen that started this one to be replaced by it.
+static OLD: AtomicU32 = AtomicU32::new(0);
+
+/// The same for only one of them, by the number of its process, while trying things out.
+fn end(process: u32) -> Result<(), String> {
+    if process == 0 { return Ok(()) }
+    unsafe extern "system" fn each(window: HWND, process: LPARAM) -> BOOL {
+        let mut whose = 0;
+        GetWindowThreadProcessId(window, Some(&mut whose));
+        if whose as isize == process.0 && crate::tasks::class(window) == "Yugen" { let _ = PostMessageW(window, WM_ENDSESSION, WPARAM(1), LPARAM(0)); }
+        true.into()
+    }
+    unsafe {
+        let Ok(open) = OpenProcess(PROCESS_SYNCHRONIZE, false, process) else { return Ok(()) };
+        let _ = EnumWindows(Some(each), LPARAM(process as isize));
+        let gone = WaitForSingleObject(open, 8000) == WAIT_OBJECT_0;
+        let _ = CloseHandle(open);
+        if gone { Ok(()) } else { Err("Yugen is still open. Quit it, then try again.".into()) }
+    }
+}
+
+/// Whether a Yugen that runs started this one to take its place, and which.
+pub fn updates(words: &[String]) -> Option<u32> { words.iter().position(|w| w == "--update").map(|i| words.get(i + 1).and_then(|n| n.parse().ok()).unwrap_or(0)) }
+
+/// Takes the place of the old one without asking anything, and opens it again. When that fails the old one goes on.
+pub fn replace(old: u32) -> Result<(), String> {
+    unsafe { let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE); }
+    OLD.store(old, Relaxed);
+    // Nobody had it installed, so there is nothing to replace.
+    if !program().exists() { return Err("Yugen is not installed here.".into()) }
+    let done = install(false, |_| {});
+    OLD.store(0, Relaxed);
+    if !running() || !pretended().is_empty() { start(false) }
+    done
 }
 
 /// Tries for a while. The guard of the old one still holds its file for a moment.
@@ -219,5 +260,7 @@ mod tests {
         assert_eq!(ask(&["C:\\Setup\\yugen.exe"]), None);
         assert_eq!(ask(&["C:\\x\\yugen.exe", "--uninstall"]), Some(true));
         assert_eq!(ask(&["yugen.exe", "--guard", "12"]), None);
+        let old = |w: &[&str]| updates(&w.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!((old(&["Yugen-Setup.exe", "--update", "42"]), old(&["Yugen-Setup.exe", "--update"]), old(&["Yugen-Setup.exe"])), (Some(42), Some(0), None));
     }
 }

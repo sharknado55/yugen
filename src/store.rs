@@ -428,7 +428,53 @@ pub struct Isle {
     /// The page it opens on: 0 what is going on, then those of [crate::isle::FIRST].
     pub first: u8,
     pub files: Vec<String>,
+    /// How many seconds it stays open when a smaller page left the pointer outside.
+    pub stays: f32,
+    /// The pills beside it: who uses the microphone and the camera, what is downloaded, the next appointment, a new version.
+    pub spy: bool,
+    pub loads: bool,
+    pub meets: bool,
+    /// They are only signs until the pointer is on one.
+    pub brief: bool,
+    pub news: bool,
 }
+
+/// The appointments of a calendar on the internet. The address is a secret, so it is never a part of a setup.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Agenda {
+    pub link: String,
+    /// How many minutes before it begins the next one is shown.
+    pub before: u8,
+}
+impl Default for Agenda { fn default() -> Self { Agenda { link: String::new(), before: 10 } } }
+
+/// Looking for a newer Yugen.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Updates {
+    /// 0 every day, 1 every hour, 2 never.
+    pub every: u8,
+    /// When it worked last, in milliseconds since 1970.
+    pub checked: i64,
+    /// The newer one that was found then, if there was one.
+    pub found: String,
+    /// A version that somebody did not want yet, and until when.
+    pub later: String,
+    pub until: i64,
+}
+
+/// For programs that work with the computer on somebody's behalf.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Agents {
+    /// Yugen holds still while one clicks in it.
+    pub calm: bool,
+    /// They may give orders from a command line.
+    pub orders: bool,
+}
+
+impl Default for Agents { fn default() -> Self { Agents { calm: true, orders: false } } }
 
 /// Something on the shelf that stays for good.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
@@ -442,7 +488,7 @@ pub struct Pin {
 }
 
 impl Default for Isle {
-    fn default() -> Self { Isle { on: true, idle: 0, parts: vec![Part::Clock, Part::Weather, Part::Battery], date: false, click: false, shy: false, skin: 0, shape: 0, music: true, timer: true, levels: true, power: true, size: 1.0, lift: 7.0, shelf: true, ears: true, first: 0, files: Vec::new() } }
+    fn default() -> Self { Isle { on: true, idle: 0, parts: vec![Part::Clock, Part::Weather, Part::Battery], date: false, click: false, shy: false, skin: 0, shape: 0, music: true, timer: true, levels: true, power: true, size: 1.0, lift: 7.0, shelf: true, ears: true, first: 0, files: Vec::new(), stays: 1.5, spy: true, loads: true, meets: true, brief: true, news: true } }
 }
 
 impl Isle {
@@ -450,6 +496,7 @@ impl Isle {
         let mut seen = Vec::new();
         self.parts.retain(|p| { let new = crate::isle::PARTS.contains(p) && !seen.contains(p); seen.push(*p); new });
         self.files.truncate(40);
+        self.stays = if self.stays.is_finite() { self.stays.clamp(0.3, 5.0) } else { 1.5 };
         if self.first as usize > crate::isle::FIRST.len() { self.first = 0 }
         self.size = if self.size.is_finite() { self.size.clamp(0.8, 1.4) } else { 1.0 };
         self.lift = if self.lift.is_finite() { self.lift.clamp(0.0, 24.0) } else { 7.0 };
@@ -497,6 +544,119 @@ impl Menu {
     }
 }
 
+/// How one wallpaper becomes the next one: whether it flows at all, which way, and how many seconds that takes.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Ink {
+    pub on: bool,
+    /// Each change takes another one of the ways, instead of [style].
+    pub shuffle: bool,
+    pub style: u8,
+    pub time: f32,
+}
+impl Default for Ink { fn default() -> Ink { Ink { on: true, shuffle: true, style: 0, time: 1.6 } } }
+
+/// What keys do in a layout, with the ones it starts with: Alt 1, Ctrl 2, Shift 4, Win 8, and the key. The left arrow stands for all four.
+pub const BINDS: [(&str, (u32, u32)); 8] = [
+    ("Close the window", (8, 0x51)), ("Tiling on or off", (8, 0x54)), ("Next layout", (12, 0x54)), ("Let a window float", (8, 0x46)), ("Turn the split", (8, 0x4F)),
+    ("Go to a window", (8, 0x25)), ("Move a window", (12, 0x25)), ("Resize a window", (9, 0x25)),
+];
+
+/// A window that was tiled: its program, where it lay before and where its tile was, in pixels of the screen.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Lay {
+    pub program: String,
+    /// What can be seen of it.
+    pub place: [i32; 4],
+    /// The same with its clear edges. For a maximized one the place it gets when it is made smaller.
+    pub full: [i32; 4],
+    pub whole: bool,
+    pub tile: [i32; 4],
+}
+
+/// How windows share the screen, and the overview of them.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+#[serde(default)]
+pub struct Order {
+    pub layout: Layout,
+    /// The one that Win + T brings back.
+    pub last: Layout,
+    /// The room between them and at the edges of the screen, in dp.
+    pub gap: f32,
+    pub edge: f32,
+    /// How round their corners are. Nothing leaves them as Windows draws them.
+    pub round: f32,
+    /// A rim of light around the one in use, how thick its line is and how much it glows.
+    pub rim: bool,
+    pub line: f32,
+    pub glow: f32,
+    /// Whether they glide, how fast, and how far they swing past their place.
+    pub moves: bool,
+    pub pace: f32,
+    pub bounce: f32,
+    /// How a new one comes: 0 it grows, 1 it slides in, 2 it fades in.
+    pub opens: u8,
+    /// How much of the screen the main window has in the master layout.
+    pub share: f32,
+    /// Whether the keys below do something, and which they are. See BINDS for what each is for.
+    pub keys: bool,
+    pub binds: Vec<(u32, u32)>,
+    /// Programs that always lie free.
+    pub free: Vec<String>,
+    /// Win + Tab opens the overview.
+    pub tab: bool,
+    /// Opening a scene minimizes everything that is not in it.
+    pub clears: bool,
+}
+
+impl Order {
+    /// The keys for one of BINDS. Nothing is 0.
+    pub fn bind(&self, i: usize) -> (u32, u32) { self.binds.get(i).copied().unwrap_or(BINDS[i].1) }
+    /// Gives it other keys. Whatever had them is left without.
+    pub fn rebind(&mut self, i: usize, to: (u32, u32)) {
+        let mut all: Vec<_> = (0..BINDS.len()).map(|i| self.bind(i)).collect();
+        for b in &mut all { if *b == to { *b = (0, 0) } }
+        all[i] = to;
+        self.binds = all;
+    }
+}
+
+impl Default for Order {
+    fn default() -> Self {
+        Order {
+            layout: Layout::Drift, last: Layout::Dwindle, gap: 10.0, edge: 10.0, round: 12.0, rim: true, line: 2.5, glow: 0.6, moves: true, pace: 1.0, bounce: 0.3, opens: 0, share: 0.55,
+            keys: true, binds: BINDS.iter().map(|b| b.1).collect(), free: Vec::new(), tab: true, clears: true,
+        }
+    }
+}
+
+/// Who decides where windows lie. In the first one everybody does it by hand, as Windows always had it.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+pub enum Layout { #[default] Drift, Dwindle, Master, Columns, Grid }
+
+impl Layout {
+    pub const ALL: [Layout; 5] = [Layout::Drift, Layout::Dwindle, Layout::Master, Layout::Columns, Layout::Grid];
+    pub const NAMES: [&'static str; 5] = ["Drift", "Dwindle", "Master", "Columns", "Grid"];
+}
+
+impl Order {
+    pub fn checked(mut self) -> Order {
+        let d = Order::default();
+        for (v, usual, from, to) in [
+            (&mut self.gap, d.gap, 0.0, 40.0), (&mut self.edge, d.edge, 0.0, 60.0), (&mut self.round, d.round, 0.0, 28.0), (&mut self.line, d.line, 1.0, 6.0), (&mut self.glow, d.glow, 0.0, 1.0),
+            (&mut self.pace, d.pace, 0.3, 2.0), (&mut self.bounce, d.bounce, 0.0, 1.0), (&mut self.share, d.share, 0.3, 0.75),
+        ] { *v = if v.is_finite() { v.clamp(from, to) } else { usual } }
+        if self.last == Layout::Drift { self.last = Layout::Dwindle }
+        self
+    }
+
+    pub fn tiled(&self) -> bool { self.layout != Layout::Drift }
+
+    /// The spring that carries the windows.
+    pub fn glide(&self) -> crate::motion::Kind { (1.0 - 0.5 * self.bounce, 2070.0 * self.pace * self.pace) }
+}
+
 /// A pinned app in the Start menu, or a folder when there are more.
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
 #[serde(default)]
@@ -540,6 +700,11 @@ pub struct State {
     pub welcomed: bool,
     pub bar: Bar,
     pub isle: Isle,
+    pub order: Order,
+    pub scenes: Vec<crate::scenes::Scene>,
+    pub agenda: Agenda,
+    pub updates: Updates,
+    pub agents: Agents,
     /// What is pinned on the shelf of the island.
     pub clips: Vec<Pin>,
     pub lyrics: Words,
@@ -549,6 +714,8 @@ pub struct State {
     pub film_saves: bool,
     /// It stands still behind a maximized window.
     pub film_rests: bool,
+    /// How one wallpaper becomes the next one.
+    pub ink: Ink,
     /// The pointer stirs the wallpapers of Afterglow.
     pub film_stirs: bool,
     /// A right click on the empty desktop opens the menu of Yugen.
@@ -561,13 +728,15 @@ pub struct State {
     pub pins: Option<Vec<crate::index::App>>,
     /// What is pinned in the Start menu. Nothing until it was opened once.
     pub tiles: Option<Vec<Tile>>,
+    /// Where windows lay before they were tiled. Most apps open again where they were last, and that can be a tile.
+    pub lay: Vec<Lay>,
 }
 
 impl Default for State {
     fn default() -> Self {
         State {
             widgets: Vec::new(), tasks: Vec::new(), water: 0, water_day: String::new(), timer_end: 0, timer_left: 0, timer_whole: 0,
-            look: Look::default(), liquid: None, snap: true, done: Vec::new(), done_day: String::new(), menu: Menu::default(), place: None, setup: String::new(), keys: (1, 0x20), engine: 0, used: Vec::new(), welcomed: false, bar: Bar::default(), isle: Isle::default(), clips: Vec::new(), lyrics: Words::default(), film: String::new(), film_saves: true, film_rests: true, film_stirs: true, right: true, game: false, game_auto: true, pins: None, tiles: None,
+            look: Look::default(), liquid: None, snap: true, done: Vec::new(), done_day: String::new(), menu: Menu::default(), place: None, setup: String::new(), keys: (1, 0x20), engine: 0, used: Vec::new(), welcomed: false, bar: Bar::default(), agenda: Agenda::default(), updates: Updates::default(), agents: Agents::default(), order: Order::default(), scenes: Vec::new(), lay: Vec::new(), isle: Isle::default(), clips: Vec::new(), lyrics: Words::default(), film: String::new(), film_saves: true, film_rests: true, ink: Ink::default(), film_stirs: true, right: true, game: false, game_auto: true, pins: None, tiles: None,
         }
     }
 }
@@ -686,6 +855,8 @@ impl State {
     pub fn checked(mut self) -> State {
         if self.liquid.take() == Some(false) { self.look.glass = Glass::Frosted }
         (self.look, self.bar, self.menu, self.isle) = (self.look.checked(), self.bar.checked(), self.menu.checked(), self.isle.checked());
+        self.order = self.order.checked();
+        self.scenes.retain(|s| s.good());
         self
     }
 

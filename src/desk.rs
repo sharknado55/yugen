@@ -10,7 +10,10 @@ use crate::signs;
 use crate::index::{self, Picture};
 use crate::store::{Kind, Part, State, Widget};
 use crate::ui::{act, hit, Act, Ui, Zone};
-use crate::{App, Mouse, Screen, RAISED, WALL};
+use crate::{App, Mouse, Screen, Who, RAISED, WALL};
+
+/// The pills at the bottom, among the parts of this window that have names. The widgets have smaller numbers.
+const BARS: u32 = 100_000;
 use std::{collections::HashMap, sync::atomic::Ordering::Relaxed, time::Instant};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::core::Result;
@@ -193,6 +196,10 @@ impl Desk {
     }
 
     /// Another picture of a film lies behind the widgets.
+    /// The middle of each widget on the screen, and the way to have one of them drawn anew.
+    pub fn middles(&self) -> impl Iterator<Item = (f32, f32)> + '_ { self.slots.iter().map(|s| s.area().middle()) }
+    pub fn stale_at(&mut self, i: usize) { if let Some(s) = self.slots.get_mut(i) { s.stale = true } }
+
     pub fn lights(&mut self) {
         for s in &mut self.slots { s.lit = true }
         for b in &mut self.bars { b.stale = true }
@@ -433,8 +440,8 @@ impl App {
         let mut moving = false;
         if let Some(h) = &self.desk.held { if h.drag.is_none() && !self.desk.editing { moving |= self.hold() } }
         let hidden = self.covered() && !self.desk.editing && !RAISED.load(Relaxed);
-        let App { desk, st, scene, gpu, weather, ticked, screens, song, eased, status, wave, lyrics, .. } = self;
-        let origin = desk.origin;
+        let App { desk, st, scene, gpu, weather, ticked, screens, song, eased, status, wave, lyrics, ink, .. } = self;
+        let (origin, accent) = (desk.origin, scene.accent);
         if st.widgets.iter().any(crate::lyrics::fits) {
             let mut sings = desk.stand.step(seconds);
             desk.stand.follow(lyrics, song.as_ref().filter(|_| st.lyrics.on), true);
@@ -455,6 +462,7 @@ impl App {
 
         for slot in &mut desk.slots {
             let Some(w) = st.widget(slot.id) else { continue };
+            if let Some(c) = ink.tone(slot.area().middle()) { scene.accent = c }
             let mut again = false;
             let moved = slot.place[0].step(seconds) | slot.place[1].step(seconds);
             for i in 2..4 { again |= slot.place[i].step(seconds) }
@@ -509,6 +517,8 @@ impl App {
                 let mut zones = Vec::new();
                 let _ = gpu.paint(&mut slot.layer, r.w.round() as u32, r.h.round() as u32, (x, y), slot.scale, scene, |p| {
                     let all = rect(0.0, 0.0, dw, dh);
+                    // In its corner, so it also names a widget that is a single button.
+                    p.says(rect(2.0, 2.0, 1.0, 1.0), || crate::say::What::Text(w.kind.name().into()));
                     let inner = faces::whole(p, &shape, st, fx, if editing { None } else { hover }, if editing { None } else { press });
                     if !editing { zones = inner; return }
                     let mut ui = Ui { p, zones: Vec::new(), hover, press, focus: None, accent };
@@ -524,6 +534,7 @@ impl App {
                     ui.p.shape(handle(bx, by, (round - 9.0).clamp(8.0, 30.0), 4.5), None, c);
                     zones = std::mem::take(&mut ui.zones);
                 });
+                crate::say::tell(Who::Desk, slot.id, (x, y), slot.scale, || crate::say::Spot::of(&zones));
                 slot.zones = zones;
                 wave.stale |= w.kind == Kind::Waves;
                 slot.layer.put(x - origin.0, y - origin.1);
@@ -567,6 +578,7 @@ impl App {
         // The two pills at the bottom of the main screen.
         let screen = screens.iter().find(|s| s.main).unwrap_or(&screens[0]);
         let s = screen.scale;
+        scene.accent = accent;
         let shown = [desk.editing, desk.message.is_some()];
         let bin = desk.held.as_ref().filter(|h| h.drag == Some(Drag::Move) && h.into.is_none()).map(|h| (true, desk.bars[0].area.has(h.now.0, h.now.1))).unwrap_or((false, false));
         if bin != desk.bin { desk.bin = bin; desk.bars[0].stale = true }
@@ -608,11 +620,13 @@ impl App {
                     }
                     zones = ui.zones;
                 });
+                crate::say::tell(Who::Desk, BARS + i as u32, (bar.area.x, bar.area.y), s, || crate::say::Spot::of(&zones));
                 bar.zones = zones;
             }
             bar.layer.put(bar.area.x - origin.0, bar.area.y - origin.1 + (1.0 - bar.up.at) * 90.0 * s);
             bar.layer.fade(gpu, bar.up.at * 2.0);
         }
+        crate::say::keep(Who::Desk, |part| if part >= BARS { shown.get((part - BARS) as usize) == Some(&true) } else { desk.slots.iter().any(|s| s.id == part) });
         self.cut(moving);
         moving
     }
@@ -995,7 +1009,7 @@ impl App {
     }
 
     /// Puts the live wallpaper between the desktop of Windows and whatever lies on that.
-    fn lift_film(&self, film: HWND) {
+    pub fn lift_film(&self, film: HWND) {
         let still = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         let above = || { let o = crate::tasks::order(self.desk.window); on_wall(&o, film.0 as isize) };
         let Some(over) = above() else { return };
